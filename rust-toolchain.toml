@@ -1,0 +1,7 @@
+# The Rust release every checkout, worktree and CI runner builds with. rustup reads
+# this file and installs the release on the first cargo call. Bumped on purpose, like
+# whatsapp-rust (docs/adr/0001-whatsapp-rust-as-the-protocol-library.md).
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

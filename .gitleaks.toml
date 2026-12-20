@@ -11,3 +11,10 @@ title = "grimstroke"
 
 [extend]
 useDefault = true
+
+# Cargo.lock holds only crate names, versions and registry checksums, written by
+# cargo. `generic-api-key` reads a dependency named `libcrux-secrets` (one of
+# whatsapp-rust's crypto crates) as a key.
+[[allowlists]]
+description = "Cargo.lock: crate names and checksums, no secrets"
+paths = ['''^Cargo\.lock$''']

@@ -1,0 +1,947 @@
+//! grimstroke: the send agent, on whatsapp-rust 0.9.0. A linked device that only
+//! SENDS: never online, never replies, ignores everything inbound, stops on
+//! enforcement signals. Still the prototype's one-shot CLI; the daemon shape is in
+//! docs/references.md.
+
+mod logic;
+
+use logic::*;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+use whatsapp_rust::PresencePolicy;
+use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::passkey::{AssertionRequest, CallbackAuthenticator, PasskeyError};
+use whatsapp_rust::prelude::*;
+use whatsapp_rust::types::events::ConnectFailureReason;
+
+// ---------- exit codes ----------
+const EXIT_OK: i32 = 0;
+const EXIT_ERR: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+const EXIT_PASSKEY: i32 = 3;
+const EXIT_STOP: i32 = 4;
+
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+static LOGFILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+static EXIT: AtomicI32 = AtomicI32::new(EXIT_OK);
+
+fn dir() -> &'static Path {
+    DIR.get().expect("dir set")
+}
+fn db_path() -> PathBuf {
+    dir().join("session.sqlite")
+}
+
+// ---------- logging: JSON lines, ids/codes/timings only ----------
+
+fn emit(level: &str, msg: &str, fields: Value) {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "time".into(),
+        json!(chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)),
+    );
+    obj.insert("level".into(), json!(level));
+    obj.insert("msg".into(), json!(msg));
+    if let Value::Object(m) = fields {
+        obj.extend(m);
+    }
+    let line = Value::Object(obj).to_string();
+    println!("{line}");
+    if let Some(m) = LOGFILE.get()
+        && let Ok(mut g) = m.lock()
+        && let Some(f) = g.as_mut()
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+fn info(msg: &str, f: Value) {
+    emit("INFO", msg, f)
+}
+fn warn(msg: &str, f: Value) {
+    emit("WARN", msg, f)
+}
+fn error(msg: &str, f: Value) {
+    emit("ERROR", msg, f)
+}
+fn fatal(msg: &str, f: Value) -> ! {
+    error(msg, f);
+    std::process::exit(EXIT_ERR)
+}
+
+/// whatsapp-rust logs through the `log` crate: keep WARN+ only, redacted.
+struct LibLogger;
+impl log::Log for LibLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            emit(
+                &r.level().to_string(),
+                &redact(&r.args().to_string()),
+                json!({"mod": r.target()}),
+            );
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn ms(d: Duration) -> String {
+    format!("{}ms", d.as_millis())
+}
+
+// ---------- stop marker ----------
+
+fn stop_path() -> PathBuf {
+    dir().join("stop.json")
+}
+fn read_stop() -> Option<String> {
+    std::fs::read_to_string(stop_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+// ---------- shared agent state + event handler ----------
+
+#[derive(Default)]
+struct State {
+    start: Option<Instant>,
+    watch: HashMap<String, Instant>, // our chosen ids -> send time
+    counts: BTreeMap<String, u64>,
+    qr_n: u32,
+    png: Option<PathBuf>,
+}
+
+struct Agent {
+    st: Mutex<State>,
+    client: OnceLock<Arc<Client>>,
+    connected: Notify,
+    offline_done: Notify,
+    read_seen: Notify,
+    paired: Notify,
+    pair_failed: Notify,
+    acked: Notify,
+    stopped: AtomicBool,
+    disconnects: AtomicU32,
+    passkey: AtomicBool,
+}
+
+const MAX_RECONNECTS: u32 = 3;
+
+impl Agent {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            st: Mutex::new(State {
+                start: Some(Instant::now()),
+                ..Default::default()
+            }),
+            client: OnceLock::new(),
+            connected: Notify::new(),
+            offline_done: Notify::new(),
+            read_seen: Notify::new(),
+            paired: Notify::new(),
+            pair_failed: Notify::new(),
+            acked: Notify::new(),
+            stopped: AtomicBool::new(false),
+            disconnects: AtomicU32::new(0),
+            passkey: AtomicBool::new(false),
+        })
+    }
+    fn t(&self) -> String {
+        ms(self.st.lock().unwrap().start.unwrap().elapsed())
+    }
+    fn count(&self, k: impl Into<String>) {
+        *self.st.lock().unwrap().counts.entry(k.into()).or_default() += 1;
+    }
+    fn watched(&self, id: &str) -> Option<Instant> {
+        self.st.lock().unwrap().watch.get(id).copied()
+    }
+    fn stop(&self, reason: &str, f: Value) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let body = json!({"at": chrono::Utc::now().to_rfc3339(), "reason": reason, "detail": f});
+        let _ = std::fs::write(stop_path(), format!("{body}\n"));
+        error(
+            "STOP: enforcement signal, stopping and refusing further connects",
+            json!({"reason": reason, "detail": f}),
+        );
+        if let Some(c) = self.client.get() {
+            c.set_auto_reconnect(false);
+        }
+        EXIT.store(EXIT_STOP, Ordering::SeqCst);
+        // wake every waiter so the command unwinds and shuts down
+        for n in [
+            &self.connected,
+            &self.offline_done,
+            &self.read_seen,
+            &self.paired,
+            &self.pair_failed,
+            &self.acked,
+        ] {
+            n.notify_one();
+        }
+    }
+    fn no_reconnect(&self) {
+        if let Some(c) = self.client.get() {
+            c.set_auto_reconnect(false);
+        }
+    }
+}
+
+struct Handler(Arc<Agent>);
+
+impl EventHandler for Handler {
+    fn handle_event(&self, event: Arc<Event>) {
+        let a = &self.0;
+        match &*event {
+            Event::Connected(_) => {
+                info("connected", json!({"t": a.t()}));
+                a.connected.notify_one();
+            }
+            Event::Disconnected(d) => {
+                let n = a.disconnects.fetch_add(1, Ordering::SeqCst) + 1;
+                info(
+                    "disconnected",
+                    json!({"reason": format!("{:?}", d.reason), "n": n, "t": a.t()}),
+                );
+                // Capped reconnects: library backoff is Fibonacci+jitter; we allow 3.
+                if n > MAX_RECONNECTS {
+                    warn(
+                        "reconnect cap reached; auto-reconnect off",
+                        json!({"disconnects": n}),
+                    );
+                    a.no_reconnect();
+                }
+            }
+            Event::OfflineSyncPreview(p) => info(
+                "offline backlog preview (ignored)",
+                json!({"total": p.total, "messages": p.messages, "receipts": p.receipts, "notifications": p.notifications, "appdata": p.app_data_changes, "calls": p.calls, "statuses": p.statuses}),
+            ),
+            Event::OfflineSyncCompleted(c) => {
+                info(
+                    "offline backlog done (ignored)",
+                    json!({"count": c.count, "t": a.t()}),
+                );
+                a.offline_done.notify_one();
+            }
+
+            // ---- pairing ----
+            Event::PairingQrCode(q) => {
+                let n = {
+                    let mut st = a.st.lock().unwrap();
+                    st.qr_n += 1;
+                    st.qr_n
+                };
+                show_qr(n, &q.code, q.timeout, a);
+            }
+            Event::PairingQrCodesExhausted(_) => {
+                error(
+                    "QR codes exhausted (no scan); nothing was linked",
+                    json!({}),
+                );
+                a.pair_failed.notify_one();
+            }
+            Event::PairingCode(c) => {
+                println!(
+                    "\n  Pairing code: {}\n  On the phone: Linked devices > Link a device > Link with phone number instead.\n",
+                    c.code
+                );
+                info(
+                    "pairing code issued",
+                    json!({"valid": ms(c.timeout), "t": a.t()}),
+                );
+            }
+            Event::PairingCodeError(e) => {
+                error(
+                    "pairing code failed",
+                    json!({"err": redact(&format!("{e:?}"))}),
+                );
+                a.pair_failed.notify_one();
+            }
+            Event::PairSuccess(p) => {
+                info(
+                    "pair success",
+                    json!({"primary_platform": p.platform, "is_business": !p.business_name.is_empty(), "device": p.id.device, "id_server": format!("{:?}", p.id.server), "lid_server": format!("{:?}", p.lid.server), "t": a.t()}),
+                );
+                a.paired.notify_one();
+            }
+            Event::PairError(e) => {
+                error("pair error", json!({"err": redact(&format!("{e:?}"))}));
+                a.pair_failed.notify_one();
+            }
+            Event::PairPasskeyRequest(r) => {
+                // Only reached if no authenticator is registered; we register one.
+                report_passkey_json(&r.request_options_json);
+                a.passkey.store(true, Ordering::SeqCst);
+                a.pair_failed.notify_one();
+            }
+            Event::PairPasskeyConfirmation(c) => {
+                info(
+                    "passkey confirmation (not auto-confirmed)",
+                    json!({"skip_handoff_ux": c.skip_handoff_ux}),
+                );
+            }
+            Event::PairPasskeyError(e) => {
+                error(
+                    "passkey error",
+                    json!({"continuation": e.continuation, "err": redact(&e.error)}),
+                );
+                a.pair_failed.notify_one();
+            }
+
+            // ---- enforcement / permanent disconnects -> stop ----
+            Event::TemporaryBan(b) => a.stop(
+                "temporary_ban",
+                json!({"code": format!("{:?}", b.code), "expire": ms(b.expire)}),
+            ),
+            Event::ConnectFailure(c) => {
+                error(
+                    "connect failure",
+                    json!({"reason": format!("{:?}", c.reason)}),
+                );
+                if matches!(
+                    c.reason,
+                    ConnectFailureReason::TempBanned
+                        | ConnectFailureReason::AccountLocked
+                        | ConnectFailureReason::UnknownLogout
+                ) {
+                    a.stop(
+                        "connect_failure",
+                        json!({"reason": format!("{:?}", c.reason)}),
+                    );
+                }
+            }
+            Event::ReachoutTimelockUpdate(u) => {
+                warn(
+                    "reachout timelock",
+                    json!({"active": u.state.is_active, "type": u.state.enforcement_type, "ends": u.state.time_enforcement_ends}),
+                );
+                if u.state.is_active == Some(true) {
+                    a.stop(
+                        "reachout_timelock",
+                        json!({"type": u.state.enforcement_type}),
+                    );
+                }
+            }
+            Event::LoggedOut(l) => {
+                error(
+                    "logged out",
+                    json!({"on_connect": l.on_connect, "reason": format!("{:?}", l.reason)}),
+                );
+                a.no_reconnect();
+                if matches!(
+                    l.reason,
+                    ConnectFailureReason::TempBanned
+                        | ConnectFailureReason::UnknownLogout
+                        | ConnectFailureReason::AccountLocked
+                ) {
+                    a.stop("logged_out", json!({"reason": format!("{:?}", l.reason)}));
+                }
+            }
+            Event::StreamReplaced(_) => {
+                error(
+                    "stream replaced: another client uses this session; not reconnecting",
+                    json!({}),
+                );
+                a.no_reconnect();
+            }
+            Event::ClientOutdated(_) => {
+                error("client outdated; not reconnecting", json!({}));
+                a.no_reconnect();
+            }
+            Event::StreamError(e) => warn("stream error", json!({"code": e.code})),
+
+            // ---- acks + receipts for our ids ----
+            Event::ServerAck(ack) => {
+                let Some(sent) = a.watched(&ack.id) else {
+                    a.count("ack_other");
+                    return;
+                };
+                let ts = ack.timestamp.as_ref().map(|t| format!("{t:?}"));
+                if let Some(code) = &ack.error {
+                    error(
+                        "server NACK for our message",
+                        json!({"id": ack.id, "class": ack.class, "code": code, "server_ts": ts, "since_send": ms(sent.elapsed())}),
+                    );
+                    if is_stop_code(code) {
+                        a.stop("nack", json!({"code": code}));
+                    }
+                } else {
+                    info(
+                        "server ack",
+                        json!({"id": ack.id, "id_is_chosen": true, "class": ack.class, "server_ts": ts, "since_send": ms(sent.elapsed())}),
+                    );
+                }
+                a.acked.notify_one();
+            }
+            Event::Receipt(r) => {
+                let mut mine = vec![];
+                let mut sent_at = None;
+                for id in &r.message_ids {
+                    if let Some(t) = a.watched(id.as_str()) {
+                        mine.push(id.as_str().to_string());
+                        sent_at = Some(t);
+                    }
+                }
+                let Some(sent) = sent_at else {
+                    a.count("receipt_other");
+                    return;
+                };
+                let typ = format!("{:?}", r.r#type);
+                info(
+                    "receipt",
+                    json!({"type": typ, "ids": mine, "ids_match_chosen": true, "from_me": r.source.is_from_me, "sender_device": r.source.sender.device, "chat_server": format!("{:?}", r.source.chat.server), "server_ts": format!("{:?}", r.timestamp), "offline": r.offline, "since_send": ms(sent.elapsed())}),
+                );
+                if typ == "Read" || typ == "ReadSelf" {
+                    a.read_seen.notify_one();
+                }
+            }
+
+            // ---- inbound: ignored, counted ----
+            Event::Messages(batch) => {
+                for m in batch.messages.iter() {
+                    let s = &m.info.source;
+                    let k = match s.chat.server {
+                        Server::Group => "msg_group",
+                        Server::Broadcast => "msg_status_or_broadcast",
+                        Server::Newsletter => "msg_newsletter",
+                        _ if s.is_from_me => "msg_from_me_other_device",
+                        _ => "msg_direct",
+                    };
+                    a.count(k);
+                }
+            }
+            Event::HistorySync(_) => a.count("history_sync (skipped)"),
+            Event::UndecryptableMessage(_) => a.count("undecryptable"),
+            Event::SelfPushNameUpdated(_) => info("own push name received", json!({})),
+            other => a.count(format!("evt_{:?}", other.kind())),
+        }
+    }
+}
+
+fn show_qr(n: u32, code: &str, timeout: Duration, a: &Agent) {
+    use qrcode::QrCode;
+    use qrcode::render::unicode::Dense1x2;
+    let Ok(qr) = QrCode::new(code.as_bytes()) else {
+        error("qr encode failed", json!({}));
+        return;
+    };
+    let png = dir().join("link-qr.png");
+    let img = qr
+        .render::<image::Luma<u8>>()
+        .min_dimensions(512, 512)
+        .build();
+    if let Err(e) = img.save(&png) {
+        warn("write qr png failed", json!({"err": e.to_string()}));
+    }
+    let term = qr
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Light)
+        .light_color(Dense1x2::Dark)
+        .quiet_zone(true)
+        .build();
+    println!(
+        "\nQR #{n} (valid {}s). Scan: WhatsApp > Settings > Linked devices > Link a device\n{term}",
+        timeout.as_secs()
+    );
+    println!(
+        "PNG: {}\nMarkdown: ![link QR]({})",
+        png.display(),
+        png.display()
+    );
+    a.st.lock().unwrap().png = Some(png);
+    info(
+        "qr issued",
+        json!({"n": n, "valid": ms(timeout), "t": a.t()}),
+    );
+}
+
+fn report_passkey_json(raw: &str) {
+    let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    error(
+        "PASSKEY REQUESTED: WhatsApp wants a WebAuthn passkey assertion to link this device. This CLI has no authenticator that can sign for WhatsApp's relying party, so linking stops here. Nothing was linked.",
+        json!({"rp_id": v.get("rpId"), "user_verification": v.get("userVerification"), "timeout_ms": v.get("timeout"), "allow_credentials": v.get("allowCredentials").and_then(|c| c.as_array()).map(|c| c.len())}),
+    );
+}
+
+// ---------- building the bot ----------
+
+async fn build(agent: &Arc<Agent>, pair_code: Option<String>) -> Bot {
+    let store = SqliteStore::open(db_path().to_str().expect("utf8 path"))
+        .await
+        .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::set_permissions(
+                format!("{}{suffix}", db_path().display()),
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+    }
+    // Anti-ban: library default DeviceProps (os "rust", platform UNKNOWN),
+    // i.e. no with_device_props. Never announce "available" (default policy is
+    // Automatic = available on connect). Don't process history sync.
+    let mut b = Bot::builder()
+        .with_backend(store)
+        .with_presence_policy(PresencePolicy::Manual)
+        .skip_history_sync()
+        .with_event_handler(Handler(agent.clone()));
+    if let Some(phone) = pair_code {
+        b = b.with_pair_code(PairCodeOptions {
+            phone_number: phone,
+            ..Default::default()
+        });
+    }
+    b.build()
+        .await
+        .unwrap_or_else(|e| fatal("build client", json!({"err": redact(&e.to_string())})))
+}
+
+async fn install_passkey_surface(client: &Arc<Client>, agent: &Arc<Agent>) {
+    // The PasskeyAuthenticator seam: we cannot produce an assertion, but we
+    // make the request loud and stop, instead of hanging or failing silently.
+    let a = agent.clone();
+    let auth = CallbackAuthenticator::new(move |req: AssertionRequest| {
+        let a = a.clone();
+        Box::pin(async move {
+            error(
+                "PASSKEY REQUESTED: WhatsApp wants a WebAuthn passkey assertion to link this device. This CLI has no authenticator that can sign for WhatsApp's relying party, so linking stops here. Nothing was linked.",
+                json!({"rp_id": req.rp_id, "user_verification": format!("{:?}", req.user_verification), "timeout_ms": req.timeout_ms, "allow_credentials": req.allow_credentials.len()}),
+            );
+            a.passkey.store(true, Ordering::SeqCst);
+            a.pair_failed.notify_one();
+            Err(PasskeyError::Backend(
+                "no WebAuthn authenticator available in grimstroke".into(),
+            ))
+        })
+    });
+    client.set_passkey_authenticator(Arc::new(auth)).await;
+}
+
+async fn wait(n: &Notify, d: Duration) -> bool {
+    tokio::select! {
+        _ = n.notified() => true,
+        _ = tokio::time::sleep(d) => false,
+        _ = tokio::signal::ctrl_c() => false,
+    }
+}
+
+async fn set_unavailable(client: &Client) {
+    match client.presence().set_unavailable().await {
+        Ok(()) => info("presence set unavailable", json!({})),
+        Err(e) => info(
+            "presence not sent; client stays offline (policy Manual)",
+            json!({"why": redact(&e.to_string())}),
+        ),
+    }
+}
+
+// ---------- commands ----------
+
+async fn cmd_link(args: &[String]) {
+    let code = match args {
+        [] => None,
+        [f, p] if f == "--code" => {
+            Some(parse_phone(p).unwrap_or_else(|e| fatal("bad --code phone", json!({"err": e}))))
+        }
+        _ => usage_exit(),
+    };
+    let agent = Agent::new();
+    let bot = build(&agent, code).await;
+    let client = bot.client();
+    if let Some(pn) = client.pn() {
+        fatal(
+            "already linked; run logout first",
+            json!({"self": mask_phone(&pn.user), "device": pn.device}),
+        );
+    }
+    let _ = agent.client.set(client.clone());
+    install_passkey_surface(&client, &agent).await;
+    let handle = bot.spawn();
+
+    let ok = tokio::select! {
+        _ = agent.paired.notified() => true,
+        _ = agent.pair_failed.notified() => false,
+        _ = tokio::signal::ctrl_c() => { error("aborted", json!({})); false }
+        _ = tokio::time::sleep(Duration::from_secs(300)) => { error("link timed out", json!({})); false }
+    };
+    if let Some(p) = agent.st.lock().unwrap().png.take() {
+        let _ = std::fs::remove_file(p);
+    }
+    if ok && !agent.stopped.load(Ordering::SeqCst) {
+        info("linked", json!({"t": agent.t()}));
+        // After pair-success the client reconnects as the new device; let the
+        // initial key/app-state exchange settle briefly, then go away.
+        if wait(&agent.connected, Duration::from_secs(30)).await {
+            wait(&agent.offline_done, Duration::from_secs(15)).await;
+            set_unavailable(&client).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let pn = client.pn();
+        info(
+            "link done; disconnecting",
+            json!({"self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.map(|j| j.device), "t": agent.t()}),
+        );
+    } else if agent.passkey.load(Ordering::SeqCst) {
+        EXIT.store(EXIT_PASSKEY, Ordering::SeqCst);
+    } else if EXIT.load(Ordering::SeqCst) == EXIT_OK {
+        EXIT.store(EXIT_ERR, Ordering::SeqCst);
+    }
+    client.set_auto_reconnect(false);
+    shutdown(handle, &agent).await;
+    if !ok {
+        // a failed/aborted link leaves an unpaired store; drop it
+        remove_session();
+    }
+}
+
+async fn cmd_send(args: &[String]) {
+    let mut wait_for = Duration::from_secs(60);
+    let mut typing = true;
+    let mut rest: Vec<&String> = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--wait" => {
+                let v = it.next().unwrap_or_else(|| usage_exit());
+                let secs: u64 = v
+                    .trim_end_matches('s')
+                    .parse()
+                    .unwrap_or_else(|_| usage_exit());
+                wait_for = Duration::from_secs(secs);
+            }
+            "--no-typing" => typing = false,
+            _ => rest.push(a),
+        }
+    }
+    if rest.len() < 2 {
+        usage_exit();
+    }
+    let target = rest[0].as_str();
+    let text = rest[1..]
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.trim().is_empty() {
+        fatal("empty text", json!({}));
+    }
+
+    let agent = Agent::new();
+    let bot = build(&agent, None).await;
+    let client = bot.client();
+    let Some(own) = client.pn() else {
+        fatal("not linked; run link first", json!({}))
+    };
+    let phone = if target == "self" || target == "me" {
+        own.user.to_string()
+    } else {
+        parse_phone(target).unwrap_or_else(|e| fatal("bad phone", json!({"err": e})))
+    };
+    let jid = Jid::pn(phone.clone());
+    let _ = agent.client.set(client.clone());
+    let handle = bot.spawn();
+
+    if !wait(&agent.connected, Duration::from_secs(30)).await
+        || agent.stopped.load(Ordering::SeqCst)
+    {
+        error("not connected within 30s", json!({}));
+        EXIT.compare_exchange(EXIT_OK, EXIT_ERR, Ordering::SeqCst, Ordering::SeqCst)
+            .ok();
+        return shutdown(handle, &agent).await;
+    }
+    // Let the offline backlog drain (we ignore it) before doing anything.
+    if !wait(&agent.offline_done, Duration::from_secs(20)).await {
+        info("no offline-sync-complete within 20s, continuing", json!({}));
+    }
+    if agent.stopped.load(Ordering::SeqCst) {
+        return shutdown(handle, &agent).await;
+    }
+    set_unavailable(&client).await;
+
+    let id = client.generate_message_id();
+    let id_s = id.as_str().to_string();
+    info(
+        "chosen message id",
+        json!({"id": id_s, "to": mask_phone(&phone), "text_chars": text.chars().count()}),
+    );
+
+    if typing {
+        let d = typing_duration(&text, rand::random::<f64>());
+        if let Err(e) = client.chatstate().send_composing(&jid).await {
+            warn("composing failed", json!({"err": redact(&e.to_string())}));
+        }
+        info("typing", json!({"for": ms(d)}));
+        tokio::time::sleep(d).await;
+        if let Err(e) = client.chatstate().send_paused(&jid).await {
+            warn("paused failed", json!({"err": redact(&e.to_string())}));
+        }
+    }
+
+    let sent_at = Instant::now();
+    agent.st.lock().unwrap().watch.insert(id_s.clone(), sent_at);
+    let req = SendRequest::new(
+        &jid,
+        whatsapp_rust::waproto::whatsapp::Message::text(text.clone()),
+    )
+    .with_options(SendOptions::default().with_message_id(id.clone()));
+    match client.send(req).await {
+        Err(e) => {
+            error(
+                "send failed",
+                json!({"id": id_s, "err": redact(&e.to_string()), "after": ms(sent_at.elapsed())}),
+            );
+            EXIT.compare_exchange(EXIT_OK, EXIT_ERR, Ordering::SeqCst, Ordering::SeqCst)
+                .ok();
+            return shutdown(handle, &agent).await;
+        }
+        Ok(res) => {
+            let rid = res.message_id.as_str().to_string();
+            agent.st.lock().unwrap().watch.insert(rid.clone(), sent_at);
+            let f = res.recipient_fanout.as_ref();
+            info(
+                "send returned",
+                json!({"chosen_id": id_s, "result_id": rid, "ids_equal": rid == id_s, "to_server": format!("{:?}", res.to.server), "returned_after": ms(sent_at.elapsed()),
+                       "fanout_addressed": f.map(|f| f.addressed), "fanout_encrypted": f.map(|f| f.encrypted), "fanout_partial": f.map(|f| f.is_partial()), "skipped_primary": f.map(|f| f.skipped_primary)}),
+            );
+        }
+    }
+    // A nack still returns Ok from send(); the ServerAck event is the truth.
+    if !wait(&agent.acked, Duration::from_secs(15)).await {
+        warn("no server ack seen within 15s", json!({"id": id_s}));
+    }
+    if !agent.stopped.load(Ordering::SeqCst) {
+        info("waiting for receipts", json!({"max": ms(wait_for)}));
+        if wait(&agent.read_seen, wait_for).await {
+            tokio::time::sleep(Duration::from_secs(2)).await; // trailing receipts
+        }
+    }
+    info("send done", json!({"total": agent.t()}));
+    shutdown(handle, &agent).await;
+}
+
+async fn cmd_logout(args: &[String]) {
+    let local_only = match args {
+        [] => false,
+        [f] if f == "--local-only" => true,
+        _ => usage_exit(),
+    };
+    if !db_path().exists() {
+        info("no session; nothing to do", json!({}));
+        return remove_session();
+    }
+    let agent = Agent::new();
+    let bot = build(&agent, None).await;
+    let client = bot.client();
+    let Some(pn) = client.pn() else {
+        info(
+            "store has no linked device; deleting local files",
+            json!({}),
+        );
+        drop(bot);
+        return remove_session();
+    };
+    if local_only {
+        drop(bot);
+        remove_session();
+        return info(
+            "local session deleted; remove the device on the phone (Linked devices) by hand",
+            json!({"device": pn.device}),
+        );
+    }
+    let _ = agent.client.set(client.clone());
+    let handle = bot.spawn();
+    client.set_auto_reconnect(false);
+    if !wait(&agent.connected, Duration::from_secs(30)).await {
+        error(
+            "could not connect for logout; remove the device on the phone then run logout --local-only",
+            json!({}),
+        );
+        EXIT.store(EXIT_ERR, Ordering::SeqCst);
+        return shutdown(handle, &agent).await;
+    }
+    let report = client.logout().await;
+    match &report.deregistration {
+        DeregistrationOutcome::Confirmed => {
+            info("unlinked from phone", json!({"device": pn.device}))
+        }
+        other => {
+            error(
+                "logout not confirmed; remove the device on the phone (Linked devices) then run logout --local-only",
+                json!({"outcome": redact(&format!("{other:?}"))}),
+            );
+            EXIT.store(EXIT_ERR, Ordering::SeqCst);
+            return shutdown(handle, &agent).await;
+        }
+    }
+    shutdown(handle, &agent).await;
+    remove_session();
+    info("local session deleted", json!({}));
+}
+
+async fn cmd_status() {
+    if let Some(r) = read_stop() {
+        warn("stop marker present", json!({"reason": r}));
+    }
+    if !db_path().exists() {
+        return info("status", json!({"linked": false}));
+    }
+    // Opens the store only; no connection.
+    let agent = Agent::new();
+    let bot = build(&agent, None).await;
+    let client = bot.client();
+    let pn = client.pn();
+    info(
+        "status",
+        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "device_props_os": "rust (library default)"}),
+    );
+    drop(bot);
+}
+
+fn cmd_wamid(args: &[String]) {
+    for s in args {
+        match decode_wamid(s) {
+            Ok(w) => println!(
+                "chat_user={} server_type={} from_me={} message_id={} extra={:?}",
+                w.chat_user,
+                w.server_type,
+                w.from_me.map_or("unknown".into(), |b| b.to_string()),
+                w.message_id,
+                w.extra
+            ),
+            Err(e) => {
+                error("wamid decode", json!({"err": e}));
+                EXIT.store(EXIT_ERR, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+async fn shutdown(handle: BotHandle, agent: &Agent) {
+    let counts = agent.st.lock().unwrap().counts.clone();
+    if !counts.is_empty() {
+        info("ignored inbound counts", json!({"counts": counts}));
+    }
+    let report = tokio::time::timeout(Duration::from_secs(15), handle.shutdown()).await;
+    if report.is_err() {
+        warn("shutdown timed out", json!({}));
+    }
+}
+
+fn remove_session() {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db_path().display()));
+    }
+    let _ = std::fs::remove_file(dir().join("link-qr.png"));
+}
+
+fn usage() {
+    eprintln!(
+        "grimstroke (whatsapp-rust 0.9.0) - send-only WhatsApp linked device
+
+  grimstroke link [--code <phone>]          link as a companion (QR by default)
+  grimstroke send [--wait <secs>] [--no-typing] <phone|self> <text>
+  grimstroke status                         local session info (no network)
+  grimstroke logout [--local-only]          unlink from the phone, delete session
+  grimstroke wamid <wamid.…>                decode a Cloud API wamid (no network)
+
+Global: --dir <path> (state dir, default .), --force (ignore stop.json; don't)
+Exit codes: 0 ok, 1 error, 2 usage, 3 passkey required, 4 STOP (enforcement)"
+    );
+}
+fn usage_exit() -> ! {
+    usage();
+    std::process::exit(EXIT_USAGE)
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut d = PathBuf::from(".");
+    let mut force = false;
+    while let Some(first) = args.first() {
+        match first.as_str() {
+            "--dir" if args.len() > 1 => {
+                d = PathBuf::from(&args[1]);
+                args.drain(..2);
+            }
+            "--force" => {
+                force = true;
+                args.remove(0);
+            }
+            _ => break,
+        }
+    }
+    if args.is_empty() {
+        usage_exit();
+    }
+    let d = std::fs::canonicalize(&d).unwrap_or(d);
+    DIR.set(d).ok();
+    let mut oo = OpenOptions::new();
+    oo.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut oo, 0o600);
+    let lf = oo.open(dir().join("agent.log")).ok();
+    LOGFILE.set(Mutex::new(lf)).ok();
+    log::set_logger(&LibLogger).ok();
+    log::set_max_level(log::LevelFilter::Warn);
+
+    let cmd = args.remove(0);
+    match cmd.as_str() {
+        "wamid" => {
+            cmd_wamid(&args);
+            std::process::exit(EXIT.load(Ordering::SeqCst));
+        }
+        "link" | "send" | "logout" | "status" => {}
+        _ => usage_exit(),
+    }
+    if cmd != "logout"
+        && cmd != "status"
+        && !force
+        && let Some(r) = read_stop()
+    {
+        fatal(
+            "stop marker present, refusing to connect",
+            json!({"reason": r, "file": stop_path().display().to_string()}),
+        );
+    }
+    // One client per session: exclusive lock (std File::try_lock; works on Windows too).
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir().join("agent.lock"))
+        .unwrap_or_else(|e| fatal("open lock", json!({"err": e.to_string()})));
+    if lock.try_lock().is_err() {
+        fatal(
+            "another grimstroke process holds the session (one client per session)",
+            json!({}),
+        );
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        match cmd.as_str() {
+            "link" => cmd_link(&args).await,
+            "send" => cmd_send(&args).await,
+            "logout" => cmd_logout(&args).await,
+            "status" => cmd_status().await,
+            _ => unreachable!(),
+        }
+    });
+    drop(lock);
+    std::process::exit(EXIT.load(Ordering::SeqCst));
+}
