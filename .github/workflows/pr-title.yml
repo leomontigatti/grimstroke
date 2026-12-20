@@ -1,0 +1,46 @@
+# PR-title gate: PRs are squash-merged, so the title lands on `main` as the
+# commit subject. It must be a conventional commit with an English subject
+# (scripts/check-pr-title.py). Its own workflow because it needs `edited`:
+# fixing a title re-runs the gate without re-running CI. A body edit (title and
+# base unchanged) runs under another name, so it cannot turn a red title green.
+name: PR title
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && github.event.changes.title == null && github.event.changes.base == null && 'skip' || 'check' }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    name: ${{ github.event.action == 'edited' && github.event.changes.title == null && github.event.changes.base == null && 'pr-title (title unchanged)' || 'pr-title' }}
+    if: github.event.action != 'edited' || github.event.changes.title != null || github.event.changes.base != null
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      # The gate as `main` has it, so a PR cannot weaken the gate that judges it.
+      # Only the PR that adds the script, when `main` has none yet, runs its own.
+      - name: the gate from main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          if git cat-file -e origin/main:scripts/check-pr-title.py 2>/dev/null; then
+            git show origin/main:scripts/check-pr-title.py > "$RUNNER_TEMP/check-pr-title.py"
+          else
+            cp scripts/check-pr-title.py "$RUNNER_TEMP/check-pr-title.py"
+          fi
+      # The title goes through `env`, never into the script: it is the PR author's text.
+      - name: check-pr-title (conventional prefix, English subject)
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: python3 -I "$RUNNER_TEMP/check-pr-title.py"

@@ -1,0 +1,47 @@
+# Review-record gate. A PR body carries a `## Review` section naming the review
+# tier, the commit the review covered, and one line per reviewer (the shared
+# `pr` skill). The shared `review-record` action derives the tier from the diff
+# and the `review-paths` block of `docs/agents/review.md`, fails a record
+# missing a reviewer that tier requires, and fails a code commit pushed after
+# the reviewed one. Dependabot's PRs pass without a record. The rules are
+# `skills/implement/scripts/review.py` in leomontigatti/agent-workflow.
+#
+# Its own workflow because it needs `edited`: updating the record re-runs the
+# gate without re-running CI.
+name: Review record
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+# Reads the repository and nothing else (zizmor `excessive-permissions`).
+permissions:
+  contents: read
+
+concurrency:
+  group: review-record-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review-record:
+    name: review-record
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      # The review paths as `main` has them, so a PR cannot lower its own tier.
+      # Only the PR that adds the file, when `main` has none yet, keeps its own.
+      - name: the review paths from main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if git cat-file -e origin/main:docs/agents/review.md 2>/dev/null; then
+            mkdir -p docs/agents
+            git show origin/main:docs/agents/review.md > docs/agents/review.md
+          fi
+      - uses: leomontigatti/agent-workflow/actions/review-record@d851c192e86f1bf540eebf9eb8bc3d0e2689dc6c # v2.10.1

@@ -1,0 +1,11 @@
+/target/
+# grimstroke's local state: a real session, its logs and markers. Never commit them.
+session.sqlite*
+agent.log
+agent.lock
+stop.json
+link-qr.png
+# secrets and local settings
+.env*
+.claude/settings.local.json
+.claude/worktrees/

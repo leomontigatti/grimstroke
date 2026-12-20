@@ -1,0 +1,13 @@
+# Secret detection for this repo. It runs in two places: `.githooks/pre-commit`
+# over the staged diff, and the `checks` job in .github/workflows/ci.yml over the
+# PR's commits. Both read this file.
+#
+# gitleaks is the client-side half. The server-side half is GitHub secret
+# scanning with push protection, which owns provider tokens. A rule goes here
+# only for a shape both miss; an allowlist entry carries a comment saying why
+# it is not a secret.
+
+title = "grimstroke"
+
+[extend]
+useDefault = true

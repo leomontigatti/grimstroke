@@ -1,0 +1,113 @@
+# CI for grimstroke. It runs on each PR to `main` and on each push to `main`.
+# Jobs, all meant to be required on `main` (branch protection is a repo
+# setting, not a file here, so renaming a job does not update it):
+#   - checks      : secrets scan, then fmt, clippy and the tests on Linux.
+#   - test        : build and tests on Windows and macOS, where whatsapp-rust
+#                   is unqualified (ADR-0001).
+#   - actions-gate: zizmor and actionlint over the workflows, and zizmor over
+#                   .github/dependabot.yml.
+#
+# Rust comes from rust-toolchain.toml: the runners' rustup installs the pinned
+# release on the first cargo call. Pins: each action is pinned to a release
+# commit, its tag in the comment, which is what Dependabot and zizmor read.
+# gitleaks and actionlint are pinned by version and checksum, zizmor by version.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Every job only reads the repository (zizmor `excessive-permissions`).
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run; on `main` every push keeps its own,
+# so a red run names the merge that broke it.
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history: the gitleaks range is the PR's commits.
+          fetch-depth: 0
+          persist-credentials: false
+      # Secrets first. Rules in `.gitleaks.toml`. The scope is the PR's own
+      # commits (`origin/main..HEAD`); on a push to main it is the pushed
+      # commits (`before..HEAD`). A manual run from `main` scans nothing: for a
+      # full scan, run `gitleaks git` locally.
+      - name: gitleaks (secrets in this PR's commits, or in a push to main)
+        env:
+          PUSHED_FROM: ${{ github.event_name == 'push' && github.event.before || '' }}
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 10 \
+            -o /tmp/gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum --check --strict -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          range="${PUSHED_FROM:-origin/main}..HEAD"
+          # A first push (no `before`, or one GitHub reports as all zeros) scans the whole branch.
+          if ! git cat-file -e "${range%%..*}^{commit}" 2>/dev/null; then range="HEAD"; fi
+          /tmp/gitleaks git --no-banner --redact --verbose --log-opts="$range"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
+
+  actions-gate:
+    name: actions-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      # The token lets zizmor's online audits read the pinned actions'
+      # releases (pin freshness, known-vulnerable actions).
+      - name: zizmor (Actions security posture, pin freshness)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pipx run zizmor==1.33.1 --format plain .github/workflows/ .github/dependabot.yml
+      - name: actionlint (workflow syntax and expressions)
+        env:
+          SHELLCHECK_OPTS: --severity=warning
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 10 \
+            -o /tmp/actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum --check --strict -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -color

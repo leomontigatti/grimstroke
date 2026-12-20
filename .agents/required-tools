@@ -1,0 +1,8 @@
+# Commands a session in this project needs on PATH, beside the shared ones (git, gh, jq, python3).
+# Read by the shared check-tool-path hook. cargo and rustup come from rustup (`~/.cargo/env` in
+# ~/.profile); cc from the system's C toolchain (build-essential), which bundled SQLite, ring and
+# the linker need.
+cargo
+rustup
+cc
+gitleaks

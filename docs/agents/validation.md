@@ -1,0 +1,65 @@
+# Validation
+
+What a session runs before it commits. CI is the merge gate; a session's job
+is to catch its own mistakes cheaply.
+
+## Before committing
+
+```sh
+cargo fmt --check                                     # rustfmt's default style
+cargo clippy --all-targets --locked -- -D warnings    # lint, every warning an error
+cargo test --locked                                   # the unit tests
+python3 -I ~/.agents/workflow/skills/domain-modeling/scripts/anchors.py   # every ADR anchor and glossary term is still in the code
+```
+
+Run this once, after your edits. Each prints its failures at their file and
+line; never pipe them into `tail` or `head`, which hides the failure.
+
+## As you go
+
+```sh
+cargo test --locked <name>      # the tests whose name holds <name>
+cargo check --locked            # types and borrows only, the fastest signal
+```
+
+## Heavy
+
+CI runs `cargo test --locked` on Windows and macOS too (the `test` job of
+`.github/workflows/ci.yml`, one leg per OS). A session cannot run those legs:
+read their result on the PR. A failure only on Windows or macOS is real, never
+flaky by default: whatsapp-rust is unqualified there
+([ADR-0001](../adr/0001-whatsapp-rust-as-the-protocol-library.md)).
+
+## Ownership
+
+| Command or gate                    | Owns                                                                                                                                                  |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cargo fmt`                        | Formatting, rustfmt defaults. The session hook formats each `.rs` file an agent writes.                                                                |
+| `cargo clippy`                     | Lint, with `-D warnings`: clippy's default groups, every warning an error.                                                                             |
+| `cargo test`                       | The unit tests (`#[cfg(test)]` modules). Nothing in them reaches WhatsApp.                                                                             |
+| `anchors.py`                       | ADR `Governs:` lines and glossary terms still name something in the tree.                                                                              |
+| `scripts/check-pr-title.py`        | A PR title is a conventional commit with an English subject ([pull-requests.md](pull-requests.md)).                                                    |
+| `.githooks/pre-commit`             | On commit: gitleaks over the staged diff (warns when missing; CI blocks), then `cargo fmt --check` and `cargo clippy` over the whole crate.            |
+| CI `checks`                        | gitleaks over the PR's commits, fmt, clippy and tests on Linux.                                                                                        |
+| CI `test`                          | Build and tests on Windows and macOS.                                                                                                                  |
+| CI `actions-gate`                  | zizmor and actionlint over the workflows.                                                                                                             |
+| `pr-title`, `review-record`        | The PR title and the PR body's `## Review` record ([review.md](review.md)).                                                                           |
+
+## Hooks
+
+The project's session hooks run in both harnesses T3 Code starts, Claude Code
+and Codex, wired from `.claude/settings.json` and `.codex/hooks.json`:
+
+- `.agents/hooks/format-edited-file.sh` runs `rustfmt` on each `.rs` file the
+  agent writes;
+- `.agents/hooks/stop-clippy.sh` blocks the end of a turn while
+  `cargo clippy --all-targets --locked -- -D warnings` fails, when a `.rs`,
+  `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml` changed.
+
+The Stop hook is a backstop, not a substitute for running § Before committing.
+`SKIP_STOP_CHECKS=1` turns it off for local work, never to get a red branch
+committed.
+
+The git hook is `.githooks/pre-commit`. `t3.json`'s worktree setup sets
+`core.hooksPath` to `.githooks`; in a checkout made another way, run
+`git config core.hooksPath .githooks` once.

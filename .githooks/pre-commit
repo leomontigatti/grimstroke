@@ -1,0 +1,19 @@
+#!/bin/sh
+# Enabled by `git config core.hooksPath .githooks`, which t3.json's worktree
+# setup runs. Any failing command stops the commit.
+set -e
+
+# Secrets first: nothing else matters if the commit carries a credential. Config
+# in `.gitleaks.toml`. A missing binary warns and lets the commit through; CI's
+# `checks` job runs the same scan and fails.
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks git --pre-commit --staged --no-banner --redact --verbose
+else
+  echo "gitleaks not installed, secret scan skipped; CI still runs it" >&2
+fi
+
+# Only when the commit touches what cargo reads: a docs-only commit skips the build.
+if git diff --cached --name-only | grep -Eq '\.rs$|(^|/)(Cargo\.(toml|lock)|rust-toolchain\.toml)$'; then
+  cargo fmt --check
+  cargo clippy --all-targets --locked --quiet -- -D warnings
+fi

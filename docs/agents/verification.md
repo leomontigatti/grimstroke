@@ -1,0 +1,85 @@
+# Verification
+
+How a session proves behaviour a user can see. grimstroke has no screen: what a
+person sees is the CLI's output, its JSON log lines, its exit code, and what
+happens on WhatsApp. Most of it is provable offline; a real link or send needs
+the owner.
+
+## Launch
+
+1. Pick a scratch state directory outside the repo, such as
+   `dir=$(mktemp -d)`; never the checkout, whose `session.sqlite*` would be a
+   real session.
+2. `cargo run --locked -- --dir "$dir" <command>`, or build once
+   (`cargo build --locked`) and run `target/debug/grimstroke --dir "$dir" ...`.
+
+`status` and `wamid` never touch the network. `link`, `send` and `logout` do,
+as the business's linked device: run them only when the user asked for that run
+in so many words and named the number (AGENTS.md). The `self` target sends to
+the "message yourself" chat, the least visible send there is.
+
+## Doctor
+
+- **`linker 'cc' not found`** or a build error in `libsqlite3-sys` or `ring`:
+  no C toolchain on PATH (`.agents/required-tools`); installing one is the
+  user's.
+- **`cargo` not found**: rustup is not on the agent shell's PATH; the fix is
+  the user's (`~/.cargo/env` in `~/.profile`).
+- **"stop marker present, refusing to connect"**: a `stop.json` in the state
+  directory. In a scratch directory, delete it. In a real one it records an
+  enforcement signal: the user decides, never `--force` on your own.
+- **"another grimstroke process holds the session"**: another run holds
+  `agent.lock` in that directory; wait for it or use your own directory.
+- **Exit code 3 on `link`**: WhatsApp asked for a passkey, which a CLI cannot
+  give ([references](../references.md#what-the-prototype-found)).
+
+## Drive
+
+Run the commands of § Feature map and read three things: stdout's JSON lines,
+`$dir/agent.log` (the same lines), and the exit code (`echo $?`). Assert on the
+log's `msg` and fields, not on their wording around them.
+
+## Evidence
+
+Quote the relevant JSON lines and the exit code in the reply. They already mask
+the number and hold no text; check before quoting that no line carries a full
+number, a JID or message text, which would itself be a bug to fix. Never commit
+a log, a session file or a QR image.
+
+## Cleanup
+
+- `rm -rf "$dir"` for a scratch directory that never linked.
+- A directory that linked a real number: `grimstroke --dir "$dir" logout`
+  unlinks it on the phone and deletes the session (`logout --local-only` when
+  the phone-side unlink fails), then remove the directory. Leaving a linked
+  session behind uses one of the number's four device slots.
+
+## Feature map
+
+Which flow proves which area.
+
+### wamid decoding
+
+Paths: `src/logic.rs` (`decode_wamid`).
+
+`wamid wamid.HBgLMTY1MDM4Nzk0MzkVAgASGBQzQUFERjg0NDEzNDdFODU3MUMxMAA=` prints
+chat user `16503879439`, from-me `false`, message id `3AADF8441347E8571C10`,
+exit 0; a garbage wamid exits 1.
+
+### Local state
+
+Paths: `src/main.rs` (`cmd_status`, the stop marker, the lock).
+
+`status` on an empty directory logs `"linked":false`, exit 0, no network. With a
+`stop.json` present, `send` refuses before connecting, exit 1. A second run on
+the same directory while one holds the lock refuses.
+
+### Link, send and stop
+
+Paths: `src/main.rs` (`cmd_link`, `cmd_send`, `handle_event`), `src/logic.rs`
+(`typing_duration`, `is_stop_code`).
+
+The owner's run only, on a number they name: `link` shows a QR and logs the
+device once paired; `send self "<text>"` logs the chosen message id, the
+server ack with `id_is_chosen`, and the delivery receipt; the phone shows the
+message as sent by a linked device. A stop signal writes `stop.json` and exits 4.

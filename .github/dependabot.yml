@@ -1,0 +1,24 @@
+# Dependabot bumps only the GitHub Actions pins. The crates and the Rust
+# release move by hand: whatsapp-rust is pinned exactly and each upgrade is
+# tested on Windows first (ADR-0001), and the tools pinned in the workflows
+# (gitleaks, actionlint, zizmor) move with a checksum beside them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A release has to be a week old.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+    # A major bump is read by hand: it can change what an action does.
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]

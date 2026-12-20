@@ -1,0 +1,81 @@
+# grimstroke
+
+A send agent for WhatsApp: a small background program on a business's office
+computer that sends the replies its staff type in a product's web inbox. It
+connects to the business's number as a WhatsApp linked device, which is an
+**unofficial client**: WhatsApp's terms forbid it, and the number can be
+restricted or banned. Each business chooses it knowing that.
+
+grimstroke stands on its own: no official WhatsApp channel ships, links to or
+mentions it, and it names none. See
+[ADR-0002](docs/adr/0002-kept-apart-from-the-official-channel.md).
+
+## How it fits
+
+```text
+customer ──► WhatsApp ──► Cloud API (coexistence) ──► official channel's webhook ──► product inbox
+                                                      (messages + smb_message_echoes)
+staff types a reply in the product inbox
+        │
+        ▼
+product ──► grimstroke (office PC, linked device, office internet) ──► WhatsApp ──► customer
+                                   │
+                                   └─► the reply comes back as an smb_message_echoes event,
+                                       and the inbox marks it as sent
+automated replies (if any) ──► product ──► official channel ──► Cloud API
+```
+
+- The number is on Cloud API **coexistence**, so the phone's WhatsApp Business
+  app keeps working, and the product's inbox receives everything through the
+  official channel: incoming messages, and what the business sends from any app
+  or linked device (`smb_message_echoes`).
+- **Automated** replies go through the Cloud API.
+- **Every manual reply** goes out through grimstroke, so it does not use Meta's
+  1,000 free service messages a month per number. Meta charges from the
+  1,001st since 1 October 2026, and 1,000 is about 33 replies a day.
+  Messages sent from the app or a linked device are free and have no 24-hour
+  window.
+- grimstroke **only sends**. It reads nothing for the inbox: Meta's webhooks
+  already carry it.
+- While the office computer is off, replies **queue** in the product and go out
+  in order when grimstroke reconnects, as WhatsApp Web does.
+- **One agent per number per office.** A number allows the phone plus four
+  linked devices; each unofficial device is one more chance of being flagged,
+  and the business may want slots for WhatsApp Web.
+- The product picks the message id before sending. Meta's `wamid` carries it,
+  so the echo can be matched to the reply. See [the wamid notes](docs/references.md#meta).
+
+## Status
+
+The prototype's one-shot CLI, on whatsapp-rust 0.9.0: it links, sends with a
+chosen message id, watches receipts and stops on enforcement signals. Next comes
+the test that matters: on a coexistence number, does a grimstroke send produce
+an echo whose `wamid` carries our id? Then the daemon shape in
+[references](docs/references.md#the-shape-to-grow-into).
+
+```sh
+cargo run -- status                       # local session info, no network
+cargo run -- wamid wamid.HBgL...          # decode a Cloud API wamid, no network
+cargo run -- link                         # link as a device (QR); touches a real number
+cargo run -- send self "test"             # send to the "message yourself" chat
+cargo run -- logout                       # unlink and delete the session
+```
+
+`--dir <path>` sets where the session, `agent.log`, `agent.lock` and `stop.json`
+live (default: the current directory). Exit codes: 0 ok, 1 error, 2 usage,
+3 passkey required, 4 stop (an enforcement signal; `stop.json` written, later
+connects refused).
+
+## Decisions
+
+- [ADR-0001](docs/adr/0001-whatsapp-rust-as-the-protocol-library.md): whatsapp-rust as the protocol library
+- [ADR-0002](docs/adr/0002-kept-apart-from-the-official-channel.md): kept apart from the official channel
+
+## References
+
+[docs/references.md](docs/references.md): the projects we learn from, the
+anti-ban practices, what the prototype found, and the sources.
+
+## Licence
+
+[MIT](LICENSE).
