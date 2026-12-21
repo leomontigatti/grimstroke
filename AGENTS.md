@@ -75,5 +75,10 @@ This repo keeps only its own facts, in the contract files the shared
   wired from `.claude/settings.json` and `.codex/hooks.json`; the git hook is
   `.githooks/pre-commit`, enabled by `t3.json`'s worktree setup
   ([validation.md](docs/agents/validation.md#hooks)).
-- **Merging**: pushing a branch and opening a PR are fine; merging to `main`
-  is the owner's.
+- **Merging, standing permission from the owner**: pushing a branch and
+  opening a PR are fine. You may merge a PR you opened without asking when it
+  changes only files under `docs/`, once every check passed, the review left
+  no open finding or **ask**, and the branch merges clean
+  (`gh pr merge <n> --squash --match-head-commit <head sha>`). This grant is
+  the ask the `babysit-pr` skill and `THREADS.md` wait for. Every other PR's
+  merge stays the owner's.
