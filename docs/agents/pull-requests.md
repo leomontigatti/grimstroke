@@ -19,4 +19,5 @@ customer (ADR-0002); this repository is public.
 - A PR targets `main`, unless it is a layer of a stack.
 - The checks a PR needs green: `checks`, `test (windows-latest)`,
   `actions-gate`, `pr-title` and `review-record`.
-- Merging is the owner's.
+- Merging is the owner's, except the `docs/`-only PRs the **Merging** bullet
+  of [AGENTS.md](../../AGENTS.md) grants the agent.
