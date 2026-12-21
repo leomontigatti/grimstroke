@@ -24,10 +24,10 @@ cargo check --locked            # types and borrows only, the fastest signal
 
 ## Heavy
 
-CI runs `cargo test --locked` on Windows and macOS too (the `test` job of
-`.github/workflows/ci.yml`, one leg per OS). A session cannot run those legs:
-read their result on the PR. A failure only on Windows or macOS is real, never
-flaky by default: whatsapp-rust is unqualified there
+CI runs `cargo test --locked` on Windows too (the `test` job of
+`.github/workflows/ci.yml`). A session cannot run that leg: read its result on
+the PR. A failure only on Windows is real, never flaky by default:
+whatsapp-rust is unqualified there
 ([ADR-0001](../adr/0001-whatsapp-rust-as-the-protocol-library.md)).
 
 ## Ownership
@@ -41,7 +41,7 @@ flaky by default: whatsapp-rust is unqualified there
 | `scripts/check-pr-title.py`        | A PR title is a conventional commit with an English subject ([pull-requests.md](pull-requests.md)).                                                    |
 | `.githooks/pre-commit`             | On commit: gitleaks over the staged diff (warns when missing; CI blocks), then `cargo fmt --check` and `cargo clippy` over the whole crate.            |
 | CI `checks`                        | gitleaks over the PR's commits, fmt, clippy and tests on Linux.                                                                                        |
-| CI `test`                          | Build and tests on Windows and macOS.                                                                                                                  |
+| CI `test`                          | Build and tests on Windows. grimstroke does not run on macOS, so CI has no macOS leg.                                                                  |
 | CI `actions-gate`                  | zizmor and actionlint over the workflows.                                                                                                             |
 | `pr-title`, `review-record`        | The PR title and the PR body's `## Review` record ([review.md](review.md)).                                                                           |
 

@@ -78,8 +78,8 @@ lands, the product's queue feeds it continuously.
   checked on each command (`link`, `send`, `logout`, `status`) and each exit
   code.
 - **Every platform.** Paths, file permissions, locks and signals are checked
-  for Windows and macOS as well as Linux (CI's `test` job runs the tests there,
-  not the connection).
+  for Windows as well as Linux (CI's `test` job runs the tests on Windows, not
+  the connection). grimstroke does not run on macOS.
 - **Docs.** README.md, `docs/references.md` and the ADRs change with the
   behaviour they describe.
 
