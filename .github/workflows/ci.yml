@@ -2,8 +2,9 @@
 # Jobs, all meant to be required on `main` (branch protection is a repo
 # setting, not a file here, so renaming a job does not update it):
 #   - checks      : secrets scan, then fmt, clippy and the tests on Linux.
-#   - test        : build and tests on Windows and macOS, where whatsapp-rust
-#                   is unqualified (ADR-0001).
+#   - test        : build and tests on Windows, where whatsapp-rust is
+#                   unqualified (ADR-0001). grimstroke does not run on macOS,
+#                   so there is no macOS leg.
 #   - actions-gate: zizmor and actionlint over the workflows, and zizmor over
 #                   .github/dependabot.yml.
 #
@@ -74,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
