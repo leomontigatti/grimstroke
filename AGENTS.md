@@ -14,8 +14,9 @@ This repo keeps only its own facts, in the contract files the shared
 [verification.md](docs/agents/verification.md),
 [review.md](docs/agents/review.md),
 [issue-tracker.md](docs/agents/issue-tracker.md),
-[pull-requests.md](docs/agents/pull-requests.md) and
-[research.md](docs/agents/research.md).
+[pull-requests.md](docs/agents/pull-requests.md),
+[research.md](docs/agents/research.md) and
+[t3-dependencies.md](docs/agents/t3-dependencies.md).
 
 ## Every task
 
