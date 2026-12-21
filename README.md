@@ -42,15 +42,19 @@ automated replies (if any) ──► product ──► official channel ──�
 - **One agent per number per office.** A number allows the phone plus four
   linked devices; each unofficial device is one more chance of being flagged,
   and the business may want slots for WhatsApp Web.
-- The product picks the message id before sending. Meta's `wamid` carries it,
-  so the echo can be matched to the reply. See [the wamid notes](docs/references.md#meta).
+- The product picks the message id before sending and records it. Meta's
+  `wamid` carries it, so the echo is matched to the reply by the decoded id,
+  never by the id's shape or the wamid's chat part. See
+  [the wamid notes](docs/references.md#meta).
 
 ## Status
 
 The prototype's one-shot CLI, on whatsapp-rust 0.9.0: it links, sends with a
-chosen message id, watches receipts and stops on enforcement signals. Next comes
-the test that matters: on a coexistence number, does a grimstroke send produce
-an echo whose `wamid` carries our id? Then the daemon shape in
+chosen message id, watches receipts and stops on enforcement signals. The test
+that matters passed on one send, on 2026-12-21: on a coexistence number, a
+grimstroke send produced an echo whose `wamid` carries our id
+([the coexistence echo test](docs/references.md#the-coexistence-echo-test)).
+Next comes the daemon shape in
 [references](docs/references.md#the-shape-to-grow-into).
 
 ```sh
