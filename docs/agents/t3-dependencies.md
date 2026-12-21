@@ -29,10 +29,10 @@ grimstroke has no T3 scheduled task or Labs workflow (checked 2026-12-21).
   harmless.
 - **Used by:** `t3.json`; `.githooks/pre-commit` and
   [validation.md](validation.md) § Hooks (the git hook is on because setup set `core.hooksPath`)
-- **Breaks if:** T3 runs the script from a directory outside the repository: `git config` and
-  `rustup` fail there (this machine has no default toolchain), and the `&&` chain stops. The
-  effect is smaller than in a Node project. `core.hooksPath` lives in the repository's shared
-  `.git/config`, and the toolchain and crates in `~/.rustup` and `~/.cargo`, so one earlier
+- **Breaks if:** T3 runs the script from a directory outside the repository: `git config` fails
+  there, and the `&&` chain stops before `rustup` and `cargo` run. That, or no setup at
+  all, matters only where no earlier setup ran: `core.hooksPath` lives in the repository's
+  shared `.git/config`, and the toolchain and crates in `~/.rustup` and `~/.cargo`, so one
   successful setup covers later worktrees. Where none has run (a fresh clone), commits skip the
   local gitleaks, `cargo fmt --check` and `cargo clippy` gate until CI's `checks` job catches
   them. After `main` bumps `rust-toolchain.toml` or `Cargo.lock`, a worktree without setup
