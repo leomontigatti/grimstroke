@@ -41,8 +41,7 @@ with `python3 -I ~/.agents/workflow/labels/sync.py` (`--dry-run` for the plan).
   restriction or ban, sends fail on a customer's machine, or the public repo
   holds a secret, a real number or a name ADR-0002 keeps out of it.
 - **A race or edge case** found in review and left unguarded is
-  `priority:later`, unless it can put the number at risk, which makes it
-  `priority:urgent`.
+  `priority:later`, unless it meets `priority:urgent` above.
 
 ## Closing an issue
 
