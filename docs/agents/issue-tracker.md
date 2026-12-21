@@ -1,6 +1,6 @@
 # Issue tracker: GitHub issues
 
-Issues, PRDs and wayfinding maps live in GitHub issues on
+Issues and PRDs live in GitHub issues on
 [`leomontigatti/grimstroke`](https://github.com/leomontigatti/grimstroke/issues),
 reached with `gh`. `#N` is an issue or a pull request of that repo. The
 repository is public: an issue or comment never names the official channel, a
@@ -26,30 +26,22 @@ The operations:
 - **Start**: `gh issue edit <n> --add-assignee @me`; an issue already assigned
   to someone else is theirs.
 - **Open the PR**: its body's closing line is `Closes #N`, one line per issue.
+- **Block**: GitHub's native relation, `gh issue edit <ticket> --add-blocked-by <other>`.
+  An issue's open blockers:
+  `gh issue view <n> --json blockedBy --jq '[.blockedBy.nodes[] | select(.state == "OPEN") | .number]'`.
 - **Close**: see [Closing an issue](#closing-an-issue).
 
 ## Labels
 
-The label list is [`.github/labels.json`](../../.github/labels.json). A new
-label is added there first, with its description, then pushed with
-`python3 -I scripts/sync-labels.py`.
+The labels, what each means and how triage uses them are shared:
+`~/.agents/workflow/labels/README.md`. grimstroke has no extras. Sync the repo
+with `python3 -I ~/.agents/workflow/labels/sync.py` (`--dry-run` for the plan).
 
-| Role                      | On GitHub                                           | Meaning                                                           |
-| ------------------------- | --------------------------------------------------- | ----------------------------------------------------------------- |
-| needs triage              | label `needs-triage`                                | The owner needs to evaluate this issue                            |
-| needs information         | label `question`, assigned to the owner             | Not specified enough to act on; a person has to decide first      |
-| work an agent may pick up | label `ready-for-agent`                             | Says what to build and how to tell it is built: a state, no trigger |
-| work for a human          | label `ready-for-human`, assigned to the owner      | Needs a human: a decision, or a run on a real number              |
-| will not be done          | none: close it                                      | Close as not planned with a `Closure:` comment                    |
-
-Triage also sets one `priority:*` label (`urgent`, `next`, `later`, `parked`,
-described in `labels.json`) and at least one type label (`bug`,
-`enhancement`, `refactor`, `chore`, `question`), and removes `needs-triage`. A
-parked issue carries a comment naming what wakes it.
-
-Blocking is GitHub's native relation: `gh issue edit <ticket> --add-blocked-by <other>`.
-An issue's open blockers:
-`gh issue view <n> --json blockedBy --jq '[.blockedBy.nodes[] | select(.state == "OPEN") | .number]'`.
+- **`priority:urgent`** here: the business's number is at risk of a
+  restriction or ban, sends fail on a customer's machine, or the public repo
+  holds a secret, a real number or a name ADR-0002 keeps out of it.
+- **A race or edge case** found in review and left unguarded is
+  `priority:later`, unless it meets `priority:urgent` above.
 
 ## Closing an issue
 
@@ -68,10 +60,10 @@ say so is closed by hand with `--reason completed`.
 
 ## Ticket operations
 
-- **The PRD** is an issue labelled `ready-for-agent`, a priority and its type.
+- **The PRD** is an issue labelled with a priority and its type.
 - **Tickets** are native sub-issues of the PRD, one level deep, created in the
   order they will be implemented with `gh issue create ... --parent <PRD>`,
-  each with the PRD's priority and type plus `ready-for-agent`. Its open ones:
+  each with the PRD's priority and type. Its open ones:
   `gh issue view <PRD> --json subIssues --jq '.subIssues.nodes[] | select(.state == "OPEN") | .number'`.
 - **Test seams**: each ticket has a `## Test seams` section after its
   acceptance criteria, from the PRD's Testing Decisions.
@@ -84,18 +76,4 @@ say so is closed by hand with `--reason completed`.
   behaviour is tested through (a pure function in `src/logic.rs`, a command's
   observable output). The `tdd` skill tests only at seams agreed here.
 - A ticket that needs a run on a real number says so, and that run is the
-  owner's (`ready-for-human`).
-
-## Wayfinding operations
-
-- **The map** is an issue labelled `wayfinder:map`. **Tickets** are native
-  sub-issues of it, each labelled `wayfinder:<type>` (`research`, `prototype`,
-  `grilling`, `task`).
-- **The frontier** is the open, unassigned, unblocked children of the map.
-- **Claiming** is `gh issue edit <ticket> --add-assignee @me`, before any work.
-
-## Research tickets
-
-A research ticket is resolved by the shared `research` agent, with the
-ticket's question and [research.md](research.md). The session posts the
-findings as a comment on the ticket, which is its resolution.
+  owner's: that ticket is assigned to the owner.
