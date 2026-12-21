@@ -72,6 +72,54 @@ watched receipts on Linux, in December 2026. What it showed about the library:
   the library's own lines at WARN and above with JIDs and long digit runs
   redacted.
 
+### The coexistence echo test
+
+The test that matters, run by the owner on 2026-12-21 on a real number in Cloud
+API coexistence (WhatsApp Business app on iOS), onboarded through the official
+channel's Embedded Signup in coexistence mode. It passed, on one send.
+
+- **Link and logout.** grimstroke was linked after the coexistence onboarding,
+  since onboarding unlinks every companion once. `link` reported
+  `primary_platform: "smbi"`, `is_business: true` and device 1, and asked for
+  no passkey. `logout` afterwards unlinked it cleanly. It logs a `logged out`
+  ERROR line with reason `LoggedOut`, which is expected for a logout we asked
+  for, and writes no stop marker.
+- **The send.** One `send` went to a customer's number. The chosen id (`3EB0`
+  and 18 hex digits, 22 characters, the format of the library's
+  `generate_message_id()`) came back equal:
+  - in `send returned` (`ids_equal: true`);
+  - in the server ack (`id_is_chosen: true`);
+  - in every receipt.
+
+  One receipt came from a `HostedLid` chat server with sender device 99, the
+  Cloud API's hosted device on the coexistence number. Delivered in about 3 s,
+  read later. No NACK, no stop signal; exit 0.
+- **The echo.** The official channel received an `smb_message_echoes` event
+  for it. Its `wamid`, decoded with `grimstroke wamid`, had `from_me=true` and
+  a `message_id` exactly equal to the chosen id: a device's own message id
+  travels into the echo's wamid. Meta says unsupported companions (WhatsApp
+  for Windows, WearOS) get no echoes ([Meta](#meta)); grimstroke, on the
+  library's default device props (platform `UNKNOWN`), did get one.
+- **The chat part is not a phone.** The echo's wamid named the customer by a
+  business-scoped user id (`chat_user=AR.<digits>`, server type 10), not by
+  phone, and so did the statuses of Cloud API sends in the same chat. The
+  product matches echoes by the decoded message id, never by the chat part.
+- **Other senders in the same chat**, for comparison:
+  - a reply typed in the Business app on the phone also produced an echo, with
+    a 20-hex-digit id starting `2A` (iOS-app style);
+  - Cloud API sends have 20-hex-digit ids starting `CE`, and produce statuses
+    but no echo;
+  - a message the customer sent from WhatsApp Web had a `3EB0` and 18-hex-digit
+    id.
+- **Telling them apart.** An echo of a grimstroke send is reliably told apart
+  from a reply typed on the phone **only by matching the decoded id against
+  the id the product recorded before sending**. The id's shape is not enough:
+  grimstroke's `3EB0…` ids look like WhatsApp Web's, so a reply typed in
+  WhatsApp Web on a linked computer would look the same.
+- **One send.** Only one send was observed (n=1). The mechanism (Meta embeds
+  the sending device's message id in the wamid) makes the match
+  deterministic, but repeat the test before relying on it at volume.
+
 ### The shape to grow into
 
 Both oxidezap/client and Velo are MIT. Velo's LICENSE is the MIT text with a
@@ -160,18 +208,29 @@ re-scan.
 - Pricing, effective 1 Oct 2026: 1,000 free service messages a month per
   number, then charged at the service rate.
   <https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing>
-- Coexistence: messages sent from the Business app or a supported companion
-  device are free and outside the 24-hour window; all companions are supported
-  except WhatsApp for Windows and WearOS; onboarding unlinks every companion
-  once. <https://developers.facebook.com/documentation/business-messaging/whatsapp/embedded-signup/onboarding-business-app-users>
+- Coexistence, as read on 2026-12-21: messages sent from the Business app or
+  a supported companion device are free and outside the 24-hour window; all
+  companions are supported except WhatsApp for Windows and WearOS, which get no
+  echoes. Its requirements:
+  - WhatsApp Business app 2.24.17 or later;
+  - onboarding unlinks every companion once, and up to four can be re-linked
+    afterwards;
+  - offered only through a Solution Partner or Tech Provider;
+  - throughput fixed at 20 messages per second;
+  - up to 180 days of history shared on request.
+
+  <https://developers.facebook.com/documentation/business-messaging/whatsapp/embedded-signup/onboarding-business-app-users>
 - `smb_message_echoes` fires for "the WhatsApp Business app or a companion
   ('linked') device".
   <https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/smb_message_echoes>
 - **wamid format** (undocumented, from decoding Meta's examples): base64 of a
-  Thrift compact struct holding the chat's phone, a from-me flag and the raw
+  Thrift compact struct holding the chat's user, a from-me flag and the raw
   message id. For example, `wamid.HBgLMTY1MDM4Nzk0MzkVAgASGBQzQUFERjg0NDEzNDdFODU3MUMxMAA=`
-  decodes to `16503879439`, `false`, `3AADF8441347E8571C10`. Meta could change
-  it; matching must degrade gracefully.
+  decodes to `16503879439`, `false`, `3AADF8441347E8571C10`. The chat's user
+  is a phone in Meta's examples, but a business-scoped user id (`AR.<digits>`)
+  in the [coexistence echo test](#the-coexistence-echo-test), so match on the
+  message id alone. Meta could change the format; matching must degrade
+  gracefully.
 
 ## WhatsApp
 
