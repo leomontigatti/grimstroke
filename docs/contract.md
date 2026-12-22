@@ -2,7 +2,8 @@
 
 Version 1. Why it exists:
 [ADR-0003](adr/0003-receive-mode-one-reader-at-a-time.md). Built so far: pairing,
-the connection, `status` and the handover. The rest is what both sides build to.
+the connection, `status`, the handover, sends and read receipts. The rest, files to
+the product and linking from it, is what both sides build to.
 
 grimstroke opens every connection; the product only answers. There are three
 endpoints, all HTTPS (plain HTTP only to a loopback address, for tests):

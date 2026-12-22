@@ -28,6 +28,17 @@ CREATE TABLE IF NOT EXISTS contact (
     phone TEXT UNIQUE,
     name TEXT
 );
+-- Ids a contact had before; docs/contract.md § `chat`.
+CREATE TABLE IF NOT EXISTS former (
+    chat_id TEXT PRIMARY KEY,
+    now TEXT NOT NULL
+);
+-- This link's sends, by message_id. The result is null from just before a message
+-- goes out until WhatsApp's answer is known.
+CREATE TABLE IF NOT EXISTS sent (
+    message_id TEXT PRIMARY KEY,
+    result TEXT
+);
 CREATE TABLE IF NOT EXISTS history (
     chat TEXT, sender TEXT, id TEXT,
     notification BLOB, -- null once its messages are here
@@ -80,12 +91,69 @@ impl Journal {
         Ok(value.as_deref() == Some("on"))
     }
 
-    /// The mode of a new link. History the last link was still to fetch went with it.
+    /// The mode of a new link. History the last link was still to fetch went with it,
+    /// and so did the record of what it sent.
     pub fn set_receive(&self, on: bool) -> Result<()> {
-        self.db.execute("DELETE FROM history", [])?;
+        self.db
+            .execute_batch("DELETE FROM history; DELETE FROM sent;")?;
         self.db.execute(
             "INSERT OR REPLACE INTO setting VALUES ('receive', ?1)",
             [if on { "on" } else { "off" }],
+        )?;
+        Ok(())
+    }
+
+    /// Whose chats these are. Another number's are forgotten: sending to one would
+    /// start a conversation.
+    pub fn linked_to(&mut self, phone: &str) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let same: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM setting WHERE name = 'phone' AND value = ?1)",
+            [phone],
+            |r| r.get(0),
+        )?;
+        if !same {
+            tx.execute_batch("DELETE FROM contact; DELETE FROM former;")?;
+            tx.execute(
+                "INSERT OR REPLACE INTO setting VALUES ('phone', ?1)",
+                [phone],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// The contact behind a `chat_id`, by its id now or one it had.
+    pub fn contact(&self, chat_id: &str) -> Result<Option<Contact>> {
+        self.db
+            .query_row(
+                "SELECT lid, phone FROM contact WHERE chat_id =
+                 coalesce((SELECT now FROM former WHERE chat_id = ?1), ?1)",
+                [chat_id],
+                |r| {
+                    Ok(Contact {
+                        lid: r.get(0)?,
+                        phone: r.get(1)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Whether this link was asked to send this before, and what came of it.
+    pub fn sent(&self, message_id: &str) -> Result<Option<Option<String>>> {
+        self.db
+            .query_row(
+                "SELECT result FROM sent WHERE message_id = ?1",
+                [message_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    pub fn set_sent(&self, message_id: &str, result: Option<&str>) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO sent VALUES (?1, ?2)",
+            params![message_id, result],
         )?;
         Ok(())
     }
@@ -299,11 +367,19 @@ fn meet(tx: &Transaction, entry: &Entry) -> Result<(String, Vec<Item>)> {
         "INSERT INTO contact VALUES (?1, ?2, ?3, ?4)",
         params![chat_id, merged.lid, merged.phone, name],
     )?;
-    let replaces = same
+    let replaces: Vec<String> = same
         .into_iter()
         .map(|(id, ..)| id)
         .filter(|id| *id != chat_id)
         .collect();
+    tx.execute("DELETE FROM former WHERE chat_id = ?1", [&chat_id])?;
+    for old in &replaces {
+        tx.execute("UPDATE former SET now = ?2 WHERE now = ?1", [old, &chat_id])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO former VALUES (?1, ?2)",
+            [old, &chat_id],
+        )?;
+    }
     chats.push(Item::Chat {
         chat_id: chat_id.clone(),
         phone: merged.phone,
@@ -399,6 +475,27 @@ mod tests {
         assert_eq!(got[2]["chat_id"], "lid:1");
         assert_eq!(got[2]["replaces"], json!(["pn:5491112345678"]));
         assert_eq!((got.len(), &got[4]["chat_id"]), (5, &json!("lid:1")));
+    }
+
+    #[test]
+    fn an_old_id_still_leads_to_its_contact_until_someone_else_has_it() {
+        let mut j = journal();
+        let phone = Some("5491112345678");
+        let lid = |j: &Journal, id: &str| j.contact(id).unwrap().map(|c| c.lid);
+        j.record(vec![entry(None, phone, "A")]).unwrap();
+        j.record(vec![entry(Some("1"), phone, "B")]).unwrap();
+        assert_eq!(lid(&j, "pn:5491112345678"), Some(Some("1".into())));
+        // The phone moves on: the old id is still the first person's.
+        j.record(vec![entry(Some("2"), phone, "C")]).unwrap();
+        assert_eq!(lid(&j, "pn:5491112345678"), Some(Some("1".into())));
+        assert_eq!(lid(&j, "lid:3"), None);
+
+        // Another number starts with no chats; the same one keeps them.
+        j.linked_to("5491187654321").unwrap();
+        assert_eq!(lid(&j, "lid:1"), None);
+        j.record(vec![entry(Some("1"), None, "D")]).unwrap();
+        j.linked_to("5491187654321").unwrap();
+        assert_eq!(lid(&j, "lid:1"), Some(Some("1".into())));
     }
 
     #[test]

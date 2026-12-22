@@ -1,4 +1,4 @@
-//! The frames of docs/contract.md that grimstroke sends to the product.
+//! The frames of docs/contract.md.
 
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +97,59 @@ pub enum ReceiptStatus {
     Delivered,
     Read,
     Played,
+}
+
+/// A `send` frame, once its `link_id` is known to be this link's.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Send {
+    pub chat_id: String,
+    pub message_id: String,
+    #[serde(flatten)]
+    pub content: Content,
+}
+
+/// The answer to a `send`, and final.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SendStatus {
+    Sent,
+    Failed {
+        error: SendError,
+        /// WhatsApp's own, when it rejected the message.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendError {
+    UnknownChat,
+    Invalid,
+    MediaUnavailable,
+    StaleLink,
+    NotSent,
+    Rejected,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename = "send_result")]
+pub struct SendResult<'a> {
+    pub message_id: &'a str,
+    #[serde(flatten)]
+    pub status: SendStatus,
+    pub at: i64,
+}
+
+/// A `read` frame, and the `read_done` that answers it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Read {
+    #[serde(rename = "type")]
+    pub frame: String,
+    pub link_id: String,
+    pub chat_id: String,
+    pub message_ids: Vec<String>,
 }
 
 /// One entry of a `handover` frame.

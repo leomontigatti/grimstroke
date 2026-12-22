@@ -44,6 +44,11 @@ pub fn typing_duration(text: &str, r: f64) -> Duration {
     Duration::from_secs_f64(d).clamp(TYPING_MIN, TYPING_MAX)
 }
 
+/// The rest between two sends to anyone, on top of the typing. `r` in [0,1).
+pub fn send_gap(r: f64) -> Duration {
+    Duration::from_secs_f64(2.0 + 4.0 * r)
+}
+
 // ---------- stop-on-error codes ----------
 
 pub const STOP_REASONS: [&str; 5] = [
