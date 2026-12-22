@@ -81,8 +81,8 @@ Receive
 mode writes the number's one-to-one chats to `journal.sqlite` whenever a command
 is connected, and `run` hands them and their files to the product it is paired with
 and does what it asks: link, send, mark as read, unlink. That is all of the
-[contract](docs/contract.md). On 2026-12-22 all of it passed on a spare number, on
-Linux, against a stand-in product; on Windows only the tests have run. An installer, a tray icon and signing are left for
+[contract](docs/contract.md). On 2026-12-22 it linked, imported history, sent and
+received on a spare number, from Linux and with a stand-in product. An installer, a tray icon and signing are left for
 later: [references](docs/references.md#the-shape-to-grow-into).
 
 ```sh

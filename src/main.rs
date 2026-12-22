@@ -311,6 +311,11 @@ impl Agent {
     }
     /// Only a live link moves between these two: a stop, or an end the product was
     /// told of, stays.
+    /// Whether sends can go out as far as the offline backlog goes.
+    fn drained(&self) -> bool {
+        let since = self.st.lock().unwrap().draining;
+        since.is_none_or(|s| s.elapsed() > Duration::from_secs(20))
+    }
     fn set_online(&self, online: bool) {
         if self.done.load(Ordering::SeqCst) {
             return;
@@ -1521,8 +1526,7 @@ impl sender::Number for Number {
             match state {
                 WhatsApp::Connected => {
                     // As `send`: the offline backlog first, but not for ever.
-                    let since = agent.and_then(|a| a.st.lock().unwrap().draining);
-                    let drained = since.is_none_or(|s| s.elapsed() > Duration::from_secs(20));
+                    let drained = agent.is_none_or(|a| a.drained());
                     // The library can end a connection and say nothing of it.
                     let up = self.0.client().is_some_and(|c| c.is_logged_in());
                     if drained && up && connection.is_some() {
@@ -1862,7 +1866,7 @@ async fn cmd_status() {
     let pn = client.pn();
     info(
         "status",
-        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired, "device_props_os": DEVICE_NAME}),
+        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired}),
     );
     drop(bot);
 }
@@ -2200,18 +2204,18 @@ mod tests {
         let agent = Agent::with(watch::Sender::default(), Some(link));
         let tell = |event| {
             Handler(agent.clone()).handle_event(Arc::new(event));
-            agent.st.lock().unwrap().draining.is_some()
+            agent.drained()
         };
         let connected = || Event::Connected(Connected::builder().build());
         let done = || Event::OfflineSyncCompleted(OfflineSyncCompleted::builder().count(1).build());
-        assert_eq!([tell(done()), tell(connected())], [false, false]);
+        assert_eq!([tell(done()), tell(connected())], [true, true]);
         Pace(agent.clone()).delay();
-        assert_eq!([tell(connected()), tell(done())], [true, false]);
+        assert_eq!([tell(connected()), tell(done())], [false, true]);
         // One that ended in between says nothing of the next.
         Pace(agent.clone()).delay();
         tell(done());
         Pace(agent.clone()).delay();
-        assert!(tell(connected()));
+        assert!(!tell(connected()));
     }
 
     /// The library is between connections, and has not said so.

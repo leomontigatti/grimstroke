@@ -233,28 +233,24 @@ pub fn history(conversation: &wa::Conversation) -> Vec<Entry> {
             history: true,
             source: None,
         });
-        let edited = edited(&origin, info.push_name.as_deref(), message);
-        entries.push((
-            origin.at,
-            std::iter::once(entry).chain(outcome).collect(),
-            edited,
-        ));
+        let whole = whole(&origin, &entry.item, info.push_name.as_deref(), message);
+        let all = std::iter::once(entry).chain(outcome).collect();
+        entries.push((origin.at, whole, all));
     }
     // Newest first on the wire. The sort is stable, so a tie keeps its order.
     entries.reverse();
     entries.sort_by_key(|(at, ..)| *at);
-    let mut here: HashSet<MessageRef> = entries
+    let mut known_messages: HashSet<MessageRef> = entries
         .iter()
-        .flat_map(|(_, e, _): &(_, Vec<Entry>, _)| e)
-        .filter_map(|e| message_of(e).cloned())
+        .flat_map(|(_, _, all): &(_, _, Vec<Entry>)| all)
+        .filter_map(|entry| message_of(entry).cloned())
         .collect();
     let mut entries: Vec<Entry> = entries
         .into_iter()
-        .flat_map(|(_, e, edited)| {
-            edited
-                .filter(|e| message_of(e).is_some_and(|m| here.insert(m.clone())))
-                .into_iter()
-                .chain(e)
+        .flat_map(|(_, whole, all)| {
+            let missing = |m: &MessageRef| known_messages.insert(m.clone());
+            let whole = whole.filter(|entry| message_of(entry).is_some_and(missing));
+            whole.into_iter().chain(all)
         })
         .collect();
     // The journal keeps the first name history gives, so give the newest at once.
@@ -271,16 +267,18 @@ fn message_of(entry: &Entry) -> Option<&MessageRef> {
     }
 }
 
-/// The message an edit in the history is of, as it reads now: the phone keeps the
-/// edit in its place.
-fn edited(origin: &Origin, name: Option<&str>, message: &wa::Message) -> Option<Entry> {
-    let protocol = message.get_base_message().protocol_message.as_option()?;
-    let edited = protocol.edited_message.as_option()?;
+/// The message an edit in the history is of, as it reads now. The phone keeps the edit
+/// in the message's place, with its time, and sends no other copy.
+fn whole(origin: &Origin, item: &Item, name: Option<&str>, row: &wa::Message) -> Option<Entry> {
+    let Item::Edit { message, .. } = item else {
+        return None;
+    };
     let origin = Origin {
-        message_id: protocol.key.as_option()?.id.clone()?,
+        message_id: message.message_id.clone(),
         ..origin.clone()
     };
-    Entry::new(&origin, name, edited)
+    let protocol = row.get_base_message().protocol_message.as_option()?;
+    Entry::new(&origin, name, protocol.edited_message.as_option()?)
 }
 
 /// What had happened to a message by the time the phone sent it as history.
@@ -757,28 +755,26 @@ mod tests {
         let conversation = proto!(wa::Conversation {
             id: "123456789@lid".into(),
             messages: vec![
-                row("C", 4, edit("B")),
-                row("B", 3, wa::Message::text("old".to_string())),
-                row("A2", 2, edit("A")),
+                row("D", 4, edit("C")),
+                row("B2", 3, edit("B")),
+                row("B", 2, wa::Message::text("old".to_string())),
                 row("A", 1, edit("A")),
             ],
         });
-        let items: Vec<_> = history(&conversation)
-            .iter()
-            .map(|e| {
-                let v = serde_json::to_value(&e.item).unwrap();
-                ["type", "message_id", "text"].map(|k| v[k].as_str().unwrap().to_string())
-            })
-            .collect();
+        let items = history(&conversation).into_iter().map(|e| {
+            let v = serde_json::to_value(&e.item).unwrap();
+            ["type", "message_id", "text", "at"].map(|k| v[k].clone())
+        });
         assert_eq!(
-            items,
-            [
-                ["message", "A", "new"],
-                ["edit", "A", "new"],
-                ["edit", "A", "new"],
-                ["message", "B", "old"],
-                ["edit", "B", "new"],
-            ]
+            json!(items.collect::<Vec<_>>()),
+            json!([
+                ["message", "A", "new", 1000],
+                ["edit", "A", "new", 1000],
+                ["message", "B", "old", 2000],
+                ["edit", "B", "new", 3000],
+                ["message", "C", "new", 4000],
+                ["edit", "C", "new", 4000],
+            ])
         );
     }
 
