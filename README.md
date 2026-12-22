@@ -1,16 +1,36 @@
 # grimstroke
 
-A send agent for WhatsApp: a small background program on a business's office
-computer that sends the replies its staff type in a product's web inbox. It
-connects to the business's number as a WhatsApp linked device, which is an
-**unofficial client**: WhatsApp's terms forbid it, and the number can be
-restricted or banned. Each business chooses it knowing that.
+A WhatsApp agent: a small background program on a business's office computer
+that sends the replies its staff type in a product's web inbox and, in receive
+mode, hands that inbox the number's messages. It connects to the business's
+number as a WhatsApp linked device, which is an **unofficial client**:
+WhatsApp's terms forbid it, and the number can be restricted or banned. Each
+business chooses it knowing that.
 
 grimstroke stands on its own: no official WhatsApp channel ships, links to or
-mentions it, and it names none. See
+mentions it, and it names no channel or product. See
 [ADR-0002](docs/adr/0002-kept-apart-from-the-official-channel.md).
 
 ## How it fits
+
+Only one source reads a number at a time
+([ADR-0003](docs/adr/0003-receive-mode-one-reader-at-a-time.md)), so there are
+two shapes. In both, the product and grimstroke speak the
+[contract](docs/contract.md).
+
+### Receive on: no official channel
+
+```text
+customer <──> WhatsApp <──> grimstroke (office PC, linked device) <──> product inbox
+```
+
+- grimstroke hands over the number's one-to-one messages, as WhatsApp Web shows
+  them: both directions, history included. Groups, statuses, broadcasts and
+  channels never leave the computer.
+- While the office computer is off, the inbox stands still. What arrived
+  meanwhile is handed over when it is back.
+
+### Receive off: beside the official channel
 
 ```text
 customer ──► WhatsApp ──► Cloud API (coexistence) ──► official channel's webhook ──► product inbox
@@ -37,14 +57,17 @@ automated replies (if any) ──► product ──► official channel ──�
   window.
 - grimstroke **only sends**. It reads nothing for the inbox: Meta's webhooks
   already carry it.
+
+### In both
+
 - While the office computer is off, replies **queue** in the product and go out
   in order when grimstroke reconnects, as WhatsApp Web does.
 - **One agent per number per office.** A number allows the phone plus four
   linked devices; each unofficial device is one more chance of being flagged,
   and the business may want slots for WhatsApp Web.
-- The product picks the message id before sending and records it. Meta's
-  `wamid` carries it, so the echo is matched to the reply by the decoded id,
-  never by the id's shape or the wamid's chat part. See
+- The product picks the message id before sending and records it. With the
+  official channel, Meta's `wamid` carries it, so the echo is matched to the
+  reply by the decoded id, never by the id's shape or the wamid's chat part. See
   [the wamid notes](docs/references.md#meta).
 
 ## Status
@@ -54,7 +77,9 @@ chosen message id, watches receipts and stops on enforcement signals. The test
 that matters passed on one send, on 2026-12-21: on a coexistence number, a
 grimstroke send produced an echo whose `wamid` carries our id
 ([the coexistence echo test](docs/references.md#the-coexistence-echo-test)).
-Next comes the daemon shape in
+Receive
+mode and the [contract](docs/contract.md) are decided but not built. They come
+next, with the daemon shape in
 [references](docs/references.md#the-shape-to-grow-into).
 
 ```sh
@@ -74,6 +99,7 @@ connects refused).
 
 - [ADR-0001](docs/adr/0001-whatsapp-rust-as-the-protocol-library.md): whatsapp-rust as the protocol library
 - [ADR-0002](docs/adr/0002-kept-apart-from-the-official-channel.md): kept apart from the official channel
+- [ADR-0003](docs/adr/0003-receive-mode-one-reader-at-a-time.md): receive mode, one reader at a time
 
 ## References
 
