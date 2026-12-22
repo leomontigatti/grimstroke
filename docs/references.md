@@ -46,9 +46,10 @@ watched receipts on Linux, in December 2026. What it showed about the library:
   (`PresencePolicy::Automatic`, like WhatsApp Web), which would show the number
   online and can stop the phone's notifications. grimstroke sets
   `PresencePolicy::Manual` and sends `unavailable` once the push name is known.
-- **History sync**: `skip_history_sync()` acks each notification so the phone
-  stops retrying, and downloads nothing. The offline backlog is drained (up to
-  20 s) before sending, then ignored.
+- **History sync**: with receive off, `skip_history_sync()` acks each
+  notification so the phone stops retrying, and downloads nothing. The offline
+  backlog is drained (up to 20 s) before sending, then ignored. With receive on,
+  the library's durability hooks write both to the journal before the ack.
 - **NACKs**: `send()` returns `Ok` even when the server refuses the message. The
   code arrives only on `Event::ServerAck.error`, so the agent watches the
   ServerAck for its own id. The library names the codes: 463 is

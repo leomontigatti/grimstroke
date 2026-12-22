@@ -6,8 +6,9 @@ use crate::contract::Item;
 use crate::receive::{Contact, Entry, history};
 use rusqlite::{Connection, OptionalExtension as _, Result, Transaction, params};
 use std::path::Path;
-use whatsapp_rust::HookResult;
+use std::sync::Mutex;
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
+use whatsapp_rust::{HistorySyncKey, HookResult};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS item (
@@ -72,33 +73,38 @@ impl Journal {
     }
 
     /// Keeps a history notification until its messages are here.
-    pub fn expect_history(&self, key: [&str; 3], notification: &[u8]) -> Result<()> {
+    pub fn expect_history(&self, key: &HistorySyncKey, notification: &[u8]) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO history VALUES (?1, ?2, ?3, ?4)",
-            params![key[0], key[1], key[2], notification],
+            params![key.chat, key.sender, key.id, notification],
         )?;
         Ok(())
     }
 
-    /// Writes a history chunk's messages and settles its notification.
-    pub fn record_history(&mut self, key: [&str; 3], compressed: &[u8]) -> HookResult<()> {
-        let tx = self.db.transaction()?;
-        let mut chats = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
-        while let Some(conversation) = chats.next_conversation()? {
-            write(&tx, history(&conversation))?;
-        }
-        tx.execute(
+    fn expects_history(&self, key: &HistorySyncKey) -> Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history WHERE chat = ?1 AND sender = ?2 AND id = ?3)",
+            [&key.chat, &key.sender, &key.id],
+            |r| r.get(0),
+        )
+    }
+
+    fn settle_history(&self, key: &HistorySyncKey) -> Result<()> {
+        self.db.execute(
             "DELETE FROM history WHERE chat = ?1 AND sender = ?2 AND id = ?3",
-            key,
+            [&key.chat, &key.sender, &key.id],
         )?;
-        Ok(tx.commit()?)
+        Ok(())
     }
 
     /// The notifications whose messages never came: a crash cut them off.
-    pub fn unfinished_history(&self) -> Result<Vec<([String; 3], Vec<u8>)>> {
+    pub fn unfinished_history(&self) -> Result<Vec<(HistorySyncKey, Vec<u8>)>> {
         self.db
             .prepare("SELECT chat, sender, id, notification FROM history")?
-            .query_map([], |r| Ok(([r.get(0)?, r.get(1)?, r.get(2)?], r.get(3)?)))?
+            .query_map([], |r| {
+                let [chat, sender, id]: [String; 3] = [r.get(0)?, r.get(1)?, r.get(2)?];
+                Ok((HistorySyncKey::new(chat, sender, id), r.get(3)?))
+            })?
             .collect()
     }
 
@@ -108,10 +114,34 @@ impl Journal {
     }
 }
 
+/// Writes a history chunk's messages, then settles its notification. Locks for one
+/// chat at a time, so new messages do not wait for the whole chunk. Returns how
+/// many chats could not be read; asking again would bring the same bytes. One
+/// import runs at a time: a replay and WhatsApp's own delivery can overlap, and the
+/// second must find the notification settled.
+pub fn import_history(
+    journal: &Mutex<Journal>,
+    key: &HistorySyncKey,
+    compressed: &[u8],
+) -> HookResult<usize> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    if !journal.lock().unwrap().expects_history(key)? {
+        return Ok(0);
+    }
+    let mut chats = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
+    while let Some(conversation) = chats.next_conversation()? {
+        let entries = history(&conversation);
+        journal.lock().unwrap().record(entries)?;
+    }
+    journal.lock().unwrap().settle_history(key)?;
+    Ok(chats.skipped_conversations())
+}
+
 fn write(tx: &Transaction, entries: Vec<Entry>) -> Result<()> {
     for mut entry in entries {
-        let (chat_id, chat) = meet(tx, &entry.contact, entry.name.as_deref())?;
-        if let Some(chat) = chat {
+        let (chat_id, chats) = meet(tx, &entry)?;
+        for chat in chats {
             insert(tx, &chat, None)?;
         }
         entry.item.set_chat_id(&chat_id);
@@ -127,9 +157,11 @@ fn insert(tx: &Transaction, item: &Item, source: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 
-/// Merges what is known about a contact. Returns its id, and a `chat` item when
-/// the product has something new to learn.
-fn meet(tx: &Transaction, contact: &Contact, name: Option<&str>) -> Result<(String, Option<Item>)> {
+/// Merges what an entry says about its contact into what is known. Returns the
+/// contact's id, and a `chat` item for each contact the product must learn about.
+/// History only fills gaps: it can be older than what is known.
+fn meet(tx: &Transaction, entry: &Entry) -> Result<(String, Vec<Item>)> {
+    let contact = &entry.contact;
     type Row = (String, Option<String>, Option<String>, Option<String>);
     let known: Vec<Row> = tx
         .prepare_cached(
@@ -144,12 +176,17 @@ fn meet(tx: &Transaction, contact: &Contact, name: Option<&str>) -> Result<(Stri
         .into_iter()
         .partition(|(_, lid, ..)| lid.is_none() || contact.lid.is_none() || *lid == contact.lid);
 
+    let owned = entry.history && !former.is_empty();
     let old = |pick: fn(&Row) -> &Option<String>| same.iter().find_map(|r| pick(r).clone());
     let merged = Contact {
         lid: contact.lid.clone().or_else(|| old(|r| &r.1)),
-        phone: contact.phone.clone().or_else(|| old(|r| &r.2)),
+        phone: newer(
+            contact.phone.clone().filter(|_| !owned),
+            old(|r| &r.2),
+            entry.history,
+        ),
     };
-    let name = name.map(String::from).or_else(|| old(|r| &r.3));
+    let name = newer(entry.name.clone(), old(|r| &r.3), entry.history);
     let chat_id = merged.chat_id();
     let row = (
         chat_id.clone(),
@@ -158,13 +195,20 @@ fn meet(tx: &Transaction, contact: &Contact, name: Option<&str>) -> Result<(Stri
         name.clone(),
     );
     if same == [row] {
-        return Ok((chat_id, None));
+        return Ok((chat_id, vec![]));
     }
     for (id, ..) in &same {
         tx.execute("DELETE FROM contact WHERE chat_id = ?1", [id])?;
     }
-    for (id, ..) in &former {
-        tx.execute("UPDATE contact SET phone = NULL WHERE chat_id = ?1", [id])?;
+    let mut chats = vec![];
+    for (id, _, _, name) in former.into_iter().filter(|_| !owned) {
+        tx.execute("UPDATE contact SET phone = NULL WHERE chat_id = ?1", [&id])?;
+        chats.push(Item::Chat {
+            chat_id: id,
+            phone: None,
+            name,
+            replaces: vec![],
+        });
     }
     tx.execute(
         "INSERT INTO contact VALUES (?1, ?2, ?3, ?4)",
@@ -175,13 +219,21 @@ fn meet(tx: &Transaction, contact: &Contact, name: Option<&str>) -> Result<(Stri
         .map(|(id, ..)| id)
         .filter(|id| *id != chat_id)
         .collect();
-    let chat = Item::Chat {
+    chats.push(Item::Chat {
         chat_id: chat_id.clone(),
         phone: merged.phone,
         name,
         replaces,
-    };
-    Ok((chat_id, Some(chat)))
+    });
+    Ok((chat_id, chats))
+}
+
+fn newer(said: Option<String>, known: Option<String>, history: bool) -> Option<String> {
+    if history {
+        known.or(said)
+    } else {
+        said.or(known)
+    }
 }
 
 #[cfg(test)]
@@ -203,6 +255,7 @@ mod tests {
                 phone: phone.map(Into::into),
             },
             name: None,
+            history: false,
             item: Item::Message {
                 message: MessageRef {
                     chat_id: String::new(),
@@ -271,11 +324,28 @@ mod tests {
         j.record(vec![entry(Some("2"), phone, "B")]).unwrap();
         j.record(vec![entry(Some("1"), None, "C")]).unwrap();
         let got = items(&j);
+        // The former owner is announced without the phone, the new one with it.
         assert_eq!(
-            (&got[2]["chat_id"], &got[2]["replaces"]),
-            (&json!("lid:2"), &json!([]))
+            (&got[2]["chat_id"], &got[2]["phone"]),
+            (&json!("lid:1"), &Value::Null)
+        );
+        assert_eq!(
+            (&got[3]["chat_id"], &got[3]["phone"], &got[3]["replaces"]),
+            (&json!("lid:2"), &json!("5491112345678"), &json!([]))
         );
         assert_eq!(got.last().unwrap()["chat_id"], "lid:1");
+    }
+
+    #[test]
+    fn history_does_not_give_a_phone_back_to_its_former_owner() {
+        let mut j = journal();
+        let phone = Some("5491112345678");
+        j.record(vec![entry(Some("2"), phone, "A")]).unwrap();
+        let mut old = entry(Some("1"), phone, "B");
+        old.history = true;
+        j.record(vec![old]).unwrap();
+        j.record(vec![entry(None, phone, "C")]).unwrap();
+        assert_eq!(items(&j).last().unwrap()["chat_id"], "lid:2");
     }
 
     /// A chunk as the phone uploads it: one chat, newest message first, and a group.
@@ -313,16 +383,20 @@ mod tests {
 
     #[test]
     fn a_history_notification_waits_for_its_messages() {
-        let mut j = journal();
-        let key = ["c", "s", "i"];
-        j.expect_history(key, b"n").unwrap();
-        assert_eq!(j.unfinished_history().unwrap().len(), 1);
-        // A chunk that cannot be read settles nothing.
-        assert!(j.record_history(key, b"not zlib").is_err());
-        assert_eq!(j.unfinished_history().unwrap().len(), 1);
+        let journal = Mutex::new(journal());
+        let key = HistorySyncKey::new("c", "s", "i");
+        let unfinished = || journal.lock().unwrap().unfinished_history().unwrap();
+        journal.lock().unwrap().expect_history(&key, b"n").unwrap();
+        // A chunk that cannot be read settles nothing and writes nothing.
+        assert!(import_history(&journal, &key, b"not zlib").is_err());
+        assert_eq!(unfinished(), [(key.clone(), b"n".to_vec())]);
+        assert_eq!(journal.lock().unwrap().waiting().unwrap(), 0);
 
-        j.record_history(key, &chunk()).unwrap();
-        assert!(j.unfinished_history().unwrap().is_empty());
+        assert_eq!(import_history(&journal, &key, &chunk()).unwrap(), 0);
+        assert!(unfinished().is_empty());
+        // Settled: a second copy of the same chunk adds nothing.
+        import_history(&journal, &key, &chunk()).unwrap();
+        let j = journal.into_inner().unwrap();
         let got: Vec<_> = items(&j)
             .iter()
             .map(|i| (i["type"].clone(), i["text"].clone(), i["status"].clone()))
@@ -347,7 +421,8 @@ mod tests {
         j.record(vec![entry(Some("1"), None, "A")]).unwrap();
         drop(j);
         let j = Journal::open(&path).unwrap();
-        assert_eq!((j.receive().unwrap(), j.waiting().unwrap()), (true, 2));
+        assert!(j.receive().unwrap());
+        assert_eq!(items(&j)[1]["message_id"], "A");
         drop(j);
         std::fs::remove_file(&path).unwrap();
     }

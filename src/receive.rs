@@ -5,8 +5,8 @@
 use crate::contract::{Content, Item, MAX_TEXT_CHARS, Media, MessageRef, ReceiptStatus};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::proto_helpers::MessageExt;
-use whatsapp_rust::types::events::Receipt;
-use whatsapp_rust::types::message::MessageInfo;
+use whatsapp_rust::types::events::{DecryptFailMode, Receipt};
+use whatsapp_rust::types::message::{MessageCategory, MessageInfo};
 use whatsapp_rust::types::presence::ReceiptType;
 use whatsapp_rust::waproto::whatsapp as wa;
 
@@ -87,6 +87,8 @@ pub struct Entry {
     /// The name the contact chose, when this carried it.
     pub name: Option<String>,
     pub item: Item,
+    /// It came with history: what it says about the contact may be out of date.
+    pub history: bool,
     /// The encoded message, when it names a file still to fetch.
     pub source: Option<Vec<u8>>,
 }
@@ -107,6 +109,7 @@ impl Entry {
                 .filter(|n| !origin.from_me && !n.is_empty())
                 .map(Into::into),
             item,
+            history: origin.history,
             source: has_file.then(|| message.encode_to_vec()),
         })
     }
@@ -136,13 +139,18 @@ pub fn received(receipt: &Receipt) -> Option<Entry> {
         contact,
         name: None,
         item,
+        history: false,
         source: None,
     })
 }
 
 /// A message this device could not decrypt. The phone may still resend it, and
-/// that copy replaces this one.
-pub fn undecryptable(info: &MessageInfo) -> Option<Entry> {
+/// that copy replaces this one. A failure WhatsApp asks to hide is of a reaction
+/// or an edit, not of a message, and nothing would ever replace it.
+pub fn undecryptable(info: &MessageInfo, mode: DecryptFailMode) -> Option<Entry> {
+    if mode == DecryptFailMode::Hide {
+        return None;
+    }
     let origin = origin(info)?;
     Some(Entry {
         contact: origin.contact.clone(),
@@ -155,13 +163,18 @@ pub fn undecryptable(info: &MessageInfo) -> Option<Entry> {
                 reason: "undecryptable".into(),
             },
         },
+        history: false,
         source: None,
     })
 }
 
 fn origin(info: &MessageInfo) -> Option<Origin> {
     let source = &info.source;
-    if source.is_group || info.is_status_stanza || source.broadcast_list_owner.is_some() {
+    if source.is_group
+        || info.is_status_stanza
+        || source.broadcast_list_owner.is_some()
+        || info.category == MessageCategory::Peer
+    {
         return None;
     }
     let alt = if source.is_from_me {
@@ -212,48 +225,50 @@ pub fn history(conversation: &wa::Conversation) -> Vec<Entry> {
         let Some(entry) = Entry::new(&origin, info.push_name.as_deref(), message) else {
             continue;
         };
-        let mut extra = vec![];
-        if origin.from_me {
-            use wa::web_message_info::Status;
-            let status = match info.status {
-                Some(Status::DELIVERY_ACK) => Some(ReceiptStatus::Delivered),
-                Some(Status::READ) => Some(ReceiptStatus::Read),
-                Some(Status::PLAYED) => Some(ReceiptStatus::Played),
-                _ => None,
-            };
-            extra.extend(status.map(|status| Item::Receipt {
-                chat_id: contact.chat_id(),
-                message_ids: vec![id.clone()],
-                status,
-                at: origin.at,
-            }));
-        }
-        extra.extend(info.reactions.iter().filter_map(|reaction| {
-            Some(Item::Reaction {
-                message: origin.message(),
-                // Here the key is the reaction's own, so its side reacted.
-                by_me: reaction.key.as_option()?.from_me.unwrap_or(false),
-                at: reaction.sender_timestamp_ms.unwrap_or(origin.at),
-                emoji: Some(reaction.text.clone().filter(|t| !t.is_empty())?),
-            })
-        }));
-        // Newest first on the wire: collect per message, reverse below.
-        entries.push((origin.at, entry, extra));
+        let outcome = outcome(&origin, info).into_iter().map(|item| Entry {
+            contact: contact.clone(),
+            name: None,
+            item,
+            history: true,
+            source: None,
+        });
+        entries.push((origin.at, std::iter::once(entry).chain(outcome).collect()));
     }
+    // Newest first on the wire. The sort is stable, so a tie keeps its order.
     entries.reverse();
-    entries.sort_by_key(|(at, ..)| *at);
+    entries.sort_by_key(|(at, _)| *at);
     entries
         .into_iter()
-        .flat_map(|(_, entry, extra)| {
-            let contact = entry.contact.clone();
-            std::iter::once(entry).chain(extra.into_iter().map(move |item| Entry {
-                contact: contact.clone(),
-                name: None,
-                item,
-                source: None,
-            }))
-        })
+        .flat_map(|(_, e): (_, Vec<_>)| e)
         .collect()
+}
+
+/// What had happened to a message by the time the phone sent it as history.
+fn outcome(origin: &Origin, info: &wa::WebMessageInfo) -> Vec<Item> {
+    use wa::web_message_info::Status;
+    let status = match info.status {
+        _ if !origin.from_me => None,
+        Some(Status::DELIVERY_ACK) => Some(ReceiptStatus::Delivered),
+        Some(Status::READ) => Some(ReceiptStatus::Read),
+        Some(Status::PLAYED) => Some(ReceiptStatus::Played),
+        _ => None,
+    };
+    let receipt = status.map(|status| Item::Receipt {
+        chat_id: origin.contact.chat_id(),
+        message_ids: vec![origin.message_id.clone()],
+        status,
+        at: origin.at,
+    });
+    let reactions = info.reactions.iter().filter_map(|reaction| {
+        Some(Item::Reaction {
+            message: origin.message(),
+            // Here the key is the reaction's own, so its side reacted.
+            by_me: reaction.key.as_option()?.from_me.unwrap_or(false),
+            at: reaction.sender_timestamp_ms.unwrap_or(origin.at),
+            emoji: Some(reaction.text.clone().filter(|t| !t.is_empty())?),
+        })
+    });
+    receipt.into_iter().chain(reactions).collect()
 }
 
 /// The item one decrypted message becomes, or `None` for protocol traffic no
@@ -269,7 +284,7 @@ pub fn item(origin: &Origin, message: &wa::Message) -> Option<Item> {
         return Some(Item::Reaction {
             message: origin.target(from_me, key.id.as_deref()?),
             by_me: origin.from_me,
-            at: origin.at,
+            at: reaction.sender_timestamp_ms.unwrap_or(origin.at),
             emoji: reaction.text.clone().filter(|t| !t.is_empty()),
         });
     }
@@ -287,11 +302,16 @@ pub fn item(origin: &Origin, message: &wa::Message) -> Option<Item> {
             }),
             Some(Type::MESSAGE_EDIT) => {
                 let edited = protocol.edited_message.as_option()?.get_base_message();
-                let (text, truncated) =
-                    cut(edited.text_content().or_else(|| edited.get_caption())?);
+                let has_caption = edited.image_message.is_set() || edited.document_message.is_set();
+                let text = edited
+                    .text_content()
+                    .or_else(|| edited.get_caption())
+                    // An edit that empties a caption leaves the field out.
+                    .or(has_caption.then_some(""))?;
+                let (text, truncated) = cut(text);
                 Some(Item::Edit {
                     message: target,
-                    at: origin.at,
+                    at: protocol.timestamp_ms.unwrap_or(origin.at),
                     text,
                     truncated,
                 })
@@ -334,7 +354,9 @@ fn content(base: &wa::Message, view_once: bool) -> Option<Content> {
         );
     }
     if let Some(document) = base.document_message.as_option() {
-        let (text, truncated) = caption(document.caption.as_deref());
+        let (text, caption_cut) = caption(document.caption.as_deref());
+        let name = document.file_name.as_deref().or(document.title.as_deref());
+        let (file_name, name_cut) = cut(name.unwrap_or(""));
         return Some(
             media(
                 &document.file_sha256,
@@ -345,16 +367,9 @@ fn content(base: &wa::Message, view_once: bool) -> Option<Content> {
                 || no_file("document"),
                 |media| Content::Document {
                     media,
-                    file_name: document
-                        .file_name
-                        .as_deref()
-                        .or(document.title.as_deref())
-                        .unwrap_or("")
-                        .chars()
-                        .take(255)
-                        .collect(),
+                    file_name,
                     text,
-                    truncated,
+                    truncated: caption_cut || name_cut,
                 },
             ),
         );
@@ -391,11 +406,18 @@ fn content(base: &wa::Message, view_once: bool) -> Option<Content> {
     unsupported("other")
 }
 
-/// Key exchange and bookkeeping that WhatsApp shows nobody.
+/// Key exchange, album headers and the like: WhatsApp shows nobody a message.
 fn is_plumbing(base: &wa::Message) -> bool {
     let mut rest = base.clone();
     rest.sender_key_distribution_message = Default::default();
     rest.message_context_info = Default::default();
+    rest.album_message = Default::default();
+    rest.pin_in_chat_message = Default::default();
+    rest.keep_in_chat_message = Default::default();
+    rest.poll_update_message = Default::default();
+    rest.enc_reaction_message = Default::default();
+    rest.enc_event_response_message = Default::default();
+    rest.secret_encrypted_message = Default::default();
     rest == wa::Message::default()
 }
 
@@ -409,9 +431,13 @@ fn media(sha256: &Option<Vec<u8>>, mime: &Option<String>, size: Option<u64>) -> 
     let sha256 = sha256.as_deref().filter(|h| h.len() == 32)?;
     Some(Media {
         media_id: sha256.iter().map(|b| format!("{b:02x}")).collect(),
+        // The sender writes this: bound it, so no item outgrows a frame.
         mime: mime
-            .clone()
-            .unwrap_or_else(|| "application/octet-stream".into()),
+            .as_deref()
+            .unwrap_or("application/octet-stream")
+            .chars()
+            .take(255)
+            .collect(),
         size: size.unwrap_or(0),
     })
 }
@@ -505,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn a_contact_is_known_by_lid_first_and_hosted_is_the_same_person() {
+    fn a_contact_is_known_by_lid_first_hosted_or_not() {
         let pn = Jid::pn("5491112345678");
         let lid = Jid::lid("123456789");
         assert_eq!(
@@ -544,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn photo_carries_its_file_and_caption() {
+    fn photo_carries_its_files_id_type_and_size_and_its_caption() {
         let message = proto!(wa::Message {
             image_message: MessageField::some(proto!(wa::message::ImageMessage {
                 file_sha256: Some(vec![0xab; 32]),
@@ -594,6 +620,7 @@ mod tests {
         // The customer reacts to our message: not from them, so from us.
         let v = wire(false, &react("👍", false));
         assert_eq!((&v["from_me"], &v["by_me"]), (&json!(true), &json!(false)));
+        assert_eq!(v["message_id"], "3EB0A1B2C3D4E5F6A7B8C9");
         assert_eq!(v["emoji"], "👍");
         // The customer takes back a reaction to their own message.
         let v = wire(false, &react("", true));
@@ -635,7 +662,11 @@ mod tests {
                 &json!(false)
             )
         );
-        assert_eq!(wire(false, &protocol(Type::REVOKE, None))["type"], "delete");
+        let delete = wire(false, &protocol(Type::REVOKE, None));
+        assert_eq!(
+            (&delete["type"], &delete["message_id"]),
+            (&json!("delete"), &json!("TARGET"))
+        );
         assert_eq!(
             wire(true, &protocol(Type::HISTORY_SYNC_NOTIFICATION, None)),
             Value::Null
@@ -652,6 +683,51 @@ mod tests {
             sender_key_distribution_message: MessageField::some(Default::default()),
         });
         assert_eq!(wire(false, &keys), Value::Null);
+        let album = proto!(wa::Message {
+            album_message: MessageField::some(Default::default()),
+        });
+        assert_eq!(wire(false, &album), Value::Null);
+    }
+
+    #[test]
+    fn an_edit_can_empty_a_caption() {
+        use wa::message::{ImageMessage, ProtocolMessage, protocol_message::Type};
+        let edit = proto!(wa::Message {
+            protocol_message: MessageField::some(proto!(ProtocolMessage {
+                key: key("TARGET", true),
+                r#type: Some(Type::MESSAGE_EDIT),
+                edited_message: MessageField::some(proto!(wa::Message {
+                    image_message: MessageField::some(ImageMessage::default()),
+                })),
+            })),
+        });
+        let v = wire(false, &edit);
+        assert_eq!((&v["type"], &v["text"]), (&json!("edit"), &json!("")));
+    }
+
+    #[test]
+    fn two_edits_in_one_second_keep_their_order() {
+        use wa::message::{ProtocolMessage, protocol_message::Type};
+        let edit = proto!(wa::Message {
+            protocol_message: MessageField::some(proto!(ProtocolMessage {
+                key: key("TARGET", true),
+                r#type: Some(Type::MESSAGE_EDIT),
+                timestamp_ms: Some(1766361600123),
+                edited_message: MessageField::some(wa::Message::text("b".to_string())),
+            })),
+        });
+        assert_eq!(wire(false, &edit)["at"], 1766361600123i64);
+    }
+
+    #[test]
+    fn a_failure_to_hide_or_the_phones_own_traffic_leaves_no_message() {
+        let mut info = MessageInfo::default();
+        info.source.chat = Jid::lid("123456789");
+        info.id = "A".to_string().into();
+        assert!(undecryptable(&info, DecryptFailMode::Show).is_some());
+        assert!(undecryptable(&info, DecryptFailMode::Hide).is_none());
+        info.category = MessageCategory::Peer;
+        assert!(undecryptable(&info, DecryptFailMode::Show).is_none());
     }
 
     #[test]

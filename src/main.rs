@@ -105,6 +105,11 @@ impl log::Log for LibLogger {
     fn flush(&self) {}
 }
 
+/// SQLite's own messages can carry the state directory's path.
+fn sqlite_code(e: &rusqlite::Error) -> String {
+    format!("{:?}", e.sqlite_error_code())
+}
+
 fn ms(d: Duration) -> String {
     format!("{}ms", d.as_millis())
 }
@@ -210,7 +215,7 @@ impl Agent {
         if let (Some(journal), Some(entry)) = (self.journal.get(), entry)
             && let Err(e) = journal.lock().unwrap().record(vec![entry])
         {
-            error("journal write failed", json!({"err": e.to_string()}));
+            error("journal write failed", json!({"err": sqlite_code(&e)}));
         }
     }
     fn no_reconnect(&self) {
@@ -223,10 +228,6 @@ impl Agent {
 /// Writes to the journal before the library acks to WhatsApp; an error leaves the
 /// message with WhatsApp, which sends it again.
 struct Receiver(Arc<Mutex<Journal>>);
-
-fn history_key(key: &HistorySyncKey) -> [&str; 3] {
-    [&key.chat, &key.sender, &key.id]
-}
 
 #[async_trait::async_trait]
 impl InboundDurabilityHook for Receiver {
@@ -248,7 +249,7 @@ impl HistorySyncDurabilityHook for Receiver {
         notification: &[u8],
     ) -> HookResult<()> {
         let journal = self.0.lock().unwrap();
-        Ok(journal.expect_history(history_key(key), notification)?)
+        Ok(journal.expect_history(key, notification)?)
     }
 
     async fn on_compressed_chunk(
@@ -257,8 +258,15 @@ impl HistorySyncDurabilityHook for Receiver {
         _: &HistorySyncMetadata<'_>,
         compressed: &[u8],
     ) -> HookResult<()> {
-        let mut journal = self.0.lock().unwrap();
-        Ok(journal.record_history(history_key(key), compressed)?)
+        let (journal, key, compressed) = (self.0.clone(), key.clone(), compressed.to_vec());
+        let skipped = tokio::task::spawn_blocking(move || {
+            journal::import_history(&journal, &key, &compressed)
+        })
+        .await??;
+        if skipped > 0 {
+            warn("history chats could not be read", json!({"count": skipped}));
+        }
+        Ok(())
     }
 }
 
@@ -269,10 +277,9 @@ async fn finish_history(client: &Arc<Client>, agent: &Agent) {
     };
     let unfinished = match journal.lock().unwrap().unfinished_history() {
         Ok(unfinished) => unfinished,
-        Err(e) => return error("journal read failed", json!({"err": e.to_string()})),
+        Err(e) => return error("journal read failed", json!({"err": sqlite_code(&e)})),
     };
-    for ([chat, sender, id], notification) in unfinished {
-        let key = HistorySyncKey::new(chat, sender, id);
+    for (key, notification) in unfinished {
         if let Err(e) = client
             .replay_history_sync_notification(&key, &notification)
             .await
@@ -320,6 +327,10 @@ impl EventHandler for Handler {
                     json!({"count": c.count, "t": a.t()}),
                 );
                 a.offline_done.notify_one();
+                if let Some(client) = a.client.get().cloned() {
+                    let a = a.clone();
+                    tokio::spawn(async move { finish_history(&client, &a).await });
+                }
             }
 
             // ---- pairing ----
@@ -498,7 +509,7 @@ impl EventHandler for Handler {
             // ---- inbound: ignored, counted ----
             Event::Messages(batch) => {
                 for m in batch.messages.iter() {
-                    if m.info.unavailable_request_id.is_some() {
+                    if !batch.hook_committed {
                         a.journal_event(receive::delivered(&m.info, &m.message));
                     }
                     let s = &m.info.source;
@@ -512,10 +523,10 @@ impl EventHandler for Handler {
                     a.count(k);
                 }
             }
-            Event::HistorySync(_) => a.count("history_sync (skipped)"),
+            Event::HistorySync(_) => a.count("history_sync"),
             Event::UndecryptableMessage(m) => {
                 a.count("undecryptable");
-                a.journal_event(receive::undecryptable(&m.info));
+                a.journal_event(receive::undecryptable(&m.info, m.decrypt_fail_mode));
             }
             Event::SelfPushNameUpdated(_) => info("own push name received", json!({})),
             other => a.count(format!("evt_{:?}", other.kind())),
@@ -570,15 +581,24 @@ fn report_passkey_json(raw: &str) {
 
 // ---------- building the bot ----------
 
-async fn build(agent: &Arc<Agent>, pair_code: Option<String>) -> Bot {
+/// The journal, when this number was linked with receive on. A journal that cannot
+/// be read is an error, since going on could lose what WhatsApp holds for it.
+fn receiving() -> rusqlite::Result<Option<Journal>> {
+    if !journal_path().exists() {
+        return Ok(None);
+    }
+    let journal = Journal::open(&journal_path())?;
+    Ok(journal.receive()?.then_some(journal))
+}
+
+fn receiving_or_exit() -> Option<Journal> {
+    receiving().unwrap_or_else(|e| fatal("open journal", json!({"err": sqlite_code(&e)})))
+}
+
+async fn build(agent: &Arc<Agent>, pair_code: Option<String>, receiving: Option<Journal>) -> Bot {
     let store = SqliteStore::open(db_path().to_str().expect("utf8 path"))
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
-    let journal = Journal::open(&journal_path())
-        .unwrap_or_else(|e| fatal("open journal", json!({"err": e.to_string()})));
-    let receive = journal
-        .receive()
-        .unwrap_or_else(|e| fatal("read journal", json!({"err": e.to_string()})));
     #[cfg(unix)]
     for path in [db_path(), journal_path()] {
         use std::os::unix::fs::PermissionsExt as _;
@@ -596,7 +616,7 @@ async fn build(agent: &Arc<Agent>, pair_code: Option<String>) -> Bot {
         .with_backend(store)
         .with_presence_policy(PresencePolicy::Manual)
         .with_event_handler(Handler(agent.clone()));
-    if receive {
+    if let Some(journal) = receiving {
         let journal = Arc::new(Mutex::new(journal));
         let _ = agent.journal.set(journal.clone());
         let receiver = Arc::new(Receiver(journal));
@@ -667,27 +687,24 @@ async fn cmd_link(args: &[String]) {
         }
         _ => usage_exit(),
     };
-    // Receive mode belongs to the link: a number already linked keeps its own.
-    let set_receive = |on| {
-        Journal::open(&journal_path())
-            .and_then(|j| {
-                let before = j.receive()?;
-                j.set_receive(on)?;
-                Ok(before)
-            })
-            .unwrap_or_else(|e| fatal("write journal", json!({"err": e.to_string()})))
-    };
-    let before = set_receive(receive);
-    let agent = Agent::new();
-    let bot = build(&agent, code).await;
-    let client = bot.client();
-    if let Some(pn) = client.pn() {
-        set_receive(before);
-        fatal(
-            "already linked; run logout first",
-            json!({"self": mask_phone(&pn.user), "device": pn.device}),
-        );
+    // Receive mode belongs to the link, so look for one before writing it.
+    if db_path().exists() {
+        let bot = build(&Agent::new(), None, None).await;
+        if let Some(pn) = bot.client().pn() {
+            fatal(
+                "already linked; run logout first",
+                json!({"self": mask_phone(&pn.user), "device": pn.device}),
+            );
+        }
     }
+    if receive || journal_path().exists() {
+        Journal::open(&journal_path())
+            .and_then(|j| j.set_receive(receive))
+            .unwrap_or_else(|e| fatal("write journal", json!({"err": sqlite_code(&e)})));
+    }
+    let agent = Agent::new();
+    let bot = build(&agent, code, receiving_or_exit()).await;
+    let client = bot.client();
     let _ = agent.client.set(client.clone());
     install_passkey_surface(&client, &agent).await;
     let handle = bot.spawn();
@@ -761,7 +778,7 @@ async fn cmd_send(args: &[String]) {
     }
 
     let agent = Agent::new();
-    let bot = build(&agent, None).await;
+    let bot = build(&agent, None, receiving_or_exit()).await;
     let client = bot.client();
     let Some(own) = client.pn() else {
         fatal("not linked; run link first", json!({}))
@@ -791,8 +808,6 @@ async fn cmd_send(args: &[String]) {
         return shutdown(handle, &agent).await;
     }
     set_unavailable(&client).await;
-    let (c, a) = (client.clone(), agent.clone());
-    tokio::spawn(async move { finish_history(&c, &a).await });
 
     let id = client.generate_message_id();
     let id_s = id.as_str().to_string();
@@ -866,7 +881,15 @@ async fn cmd_logout(args: &[String]) {
         return remove_session();
     }
     let agent = Agent::new();
-    let bot = build(&agent, None).await;
+    // A broken journal must not keep the number linked.
+    let journal = receiving().unwrap_or_else(|e| {
+        warn(
+            "journal not readable; messages arriving during logout are lost",
+            json!({"err": sqlite_code(&e)}),
+        );
+        None
+    });
+    let bot = build(&agent, None, journal).await;
     let client = bot.client();
     let Some(pn) = client.pn() else {
         info(
@@ -923,12 +946,19 @@ async fn cmd_status() {
     }
     // Opens the store only; no connection.
     let agent = Agent::new();
-    let bot = build(&agent, None).await;
+    let journal = receiving();
+    if let Err(e) = &journal {
+        warn("journal not readable", json!({"err": sqlite_code(e)}));
+    }
+    // Null when the journal cannot say.
+    let receive = journal.as_ref().ok().map(Option::is_some);
+    let waiting = journal.ok().flatten().and_then(|j| j.waiting().ok());
+    let bot = build(&agent, None, None).await;
     let client = bot.client();
     let pn = client.pn();
     info(
         "status",
-        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": agent.journal.get().is_some(), "to_hand_over": agent.journal.get().and_then(|j| j.lock().unwrap().waiting().ok()), "device_props_os": "rust (library default)"}),
+        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "device_props_os": "rust (library default)"}),
     );
     drop(bot);
 }
