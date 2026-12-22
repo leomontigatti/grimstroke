@@ -104,13 +104,23 @@ connects refused).
 
 ## Install on Windows, by hand
 
-Needs no administrator. The program is not signed, so SmartScreen warns once, and a
-computer with Smart App Control on refuses it.
+Needs no administrator. The program is not signed, so SmartScreen may warn about it, and
+a computer with Smart App Control on refuses it: look first under Windows Security, App &
+browser control, Smart App Control.
 
-1. On a computer with Rust and the MSVC Build Tools, run
+1. On the office computer, download `grimstroke.exe` and `grimstroke.exe.sha256` from the
+   [latest release](https://github.com/leomontigatti/grimstroke/releases/latest). In
+   PowerShell, in the folder they are in, check that the download is whole. It must say
+   `True`:
+
+   ```powershell
+   (Get-FileHash grimstroke.exe).Hash -eq (-split (Get-Content grimstroke.exe.sha256))[0]
+   ```
+
+   To build it instead, on a computer with Rust and the MSVC Build Tools, run
    `cargo build --release --locked`. It makes `target\release\grimstroke.exe`.
-2. On the office computer, in PowerShell, make two folders. The second will hold the
-   number's keys and customers' messages: only this user can read it there.
+2. In PowerShell, make two folders. The second will hold the number's keys and
+   customers' messages: only this user can read it there.
 
    ```powershell
    mkdir "$env:LOCALAPPDATA\Programs\grimstroke", "$env:LOCALAPPDATA\grimstroke"
