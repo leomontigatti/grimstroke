@@ -7,12 +7,14 @@ use crate::{error, info, warn};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_websockets::{ClientBuilder, Limits, Message, upgrade};
 use ureq::http::{HeaderValue, Uri, header};
@@ -22,6 +24,9 @@ const MAX_FRAME: usize = 1024 * 1024;
 const PING: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(90);
 const CONNECT: Duration = Duration::from_secs(30);
+/// A file at the size limit over a slow office line.
+const FILE: Duration = Duration::from_secs(600);
+const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const REVOKED: u16 = 4003;
 
@@ -67,29 +72,44 @@ impl Inbox {
         file.sync_all()?;
         Ok(new)
     }
+
+    /// A file a send names, or nothing when the product cannot give it. Blocks.
+    pub fn file(&self, media_id: &str) -> Option<Vec<u8>> {
+        let request = http(FILE)
+            .get(format!("{}/media/{media_id}", self.url))
+            .header(header::AUTHORIZATION, bearer(&self.token)?);
+        let mut answer = request.call().ok()?;
+        if answer.status() != 200 {
+            return None;
+        }
+        let file = answer.body_mut().with_config().limit(MAX_FILE);
+        let file = file.read_to_vec().ok()?;
+        (hex::encode(sha2::Sha256::digest(&file)) == media_id).then_some(file)
+    }
+}
+
+fn http(limit: Duration) -> ureq::Agent {
+    // Deprecated only for lacking post-quantum key exchange. whatsapp-rust is on
+    // `ring` too, and a second provider would need more build tools on Windows.
+    #[allow(deprecated)]
+    let crypto = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(crypto)
+                .build(),
+        )
+        // A redirect could carry the code or the token somewhere else.
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(limit));
+    ureq::Agent::new_with_config(config.build())
 }
 
 /// Trades a one-time code for a token. Blocks.
 pub fn pair(address: &str, code: &str) -> Result<Inbox, PairError> {
     let (address, origin) = endpoint(address).ok_or(PairError::Address)?;
-    // Deprecated only for lacking post-quantum key exchange. whatsapp-rust is on
-    // `ring` too, and a second provider would need more build tools on Windows.
-    #[allow(deprecated)]
-    let crypto = Arc::new(rustls::crypto::ring::default_provider());
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .unversioned_rustls_crypto_provider(crypto)
-                    .build(),
-            )
-            // A redirect could carry the code somewhere else.
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(CONNECT))
-            .build(),
-    );
-    let mut answer = agent
+    let mut answer = http(CONNECT)
         .post(format!("{address}/pair"))
         .content_type("application/json")
         .send(json!({"contract": 1, "code": code}).to_string())
@@ -152,6 +172,18 @@ fn bearer(token: &str) -> Option<HeaderValue> {
 
 // ---------- the connection ----------
 
+/// Between the connection and what acts on the product's frames.
+pub struct Wire {
+    /// `send` and `read` frames, as they come.
+    /// Each has the number of the connection it came on.
+    pub asked: mpsc::UnboundedSender<(u64, Value)>,
+    /// The connection now. What an earlier one asked, and nobody has started on, the
+    /// product asks again.
+    pub connection: Arc<AtomicU64>,
+    /// Their answers. One lost with the connection is asked for again.
+    pub answers: mpsc::UnboundedReceiver<String>,
+}
+
 enum End {
     Revoked,
     /// Why, with nothing in it that names the product.
@@ -163,14 +195,15 @@ enum End {
 pub async fn serve(
     inbox: &Inbox,
     mut status: watch::Receiver<Status>,
-    journal: Option<Arc<Mutex<Journal>>>,
+    journal: Arc<Mutex<Journal>>,
+    mut wire: Wire,
 ) {
     let mut wait = Duration::from_secs(1);
     loop {
         // Whether the product said anything: a connection it only opens and closes
         // does not count as one that works.
         let mut heard = false;
-        match session(inbox, &mut status, journal.as_deref(), &mut heard).await {
+        match session(inbox, &mut status, &journal, &mut wire, &mut heard).await {
             End::Revoked => return error("the product revoked this pairing", json!({})),
             End::Lost(why) => warn("product connection lost", json!({"why": why})),
         }
@@ -185,7 +218,8 @@ pub async fn serve(
 async fn session(
     inbox: &Inbox,
     status: &mut watch::Receiver<Status>,
-    journal: Option<&Mutex<Journal>>,
+    journal: &Mutex<Journal>,
+    wire: &mut Wire,
     heard: &mut bool,
 ) -> End {
     let mut socket = match timeout(CONNECT, connect(inbox)).await {
@@ -194,7 +228,8 @@ async fn session(
         Err(_) => return End::Lost("timeout".into()),
     };
     info("product connected", json!({}));
-    let added = journal.map_or_else(Arc::<Notify>::default, |j| j.lock().unwrap().added.clone());
+    let connection = wire.connection.fetch_add(1, Ordering::SeqCst) + 1;
+    let added: Arc<Notify> = journal.lock().unwrap().added.clone();
     let mut ping = tokio::time::interval_at(Instant::now() + PING, PING);
     let mut heard_at = Instant::now();
     let mut unanswered: Option<i64> = None;
@@ -202,7 +237,7 @@ async fn session(
     loop {
         // `status` goes first on every connection, so nothing else waits on it.
         let told = status.has_changed().is_ok_and(|changed| !changed);
-        if let (true, None, Some(journal)) = (told, unanswered, journal) {
+        if told && unanswered.is_none() {
             unanswered = match hand_over(&mut socket, journal).await {
                 Ok(seq) => seq,
                 Err(end) => return end,
@@ -213,6 +248,7 @@ async fn session(
                 let status = status.borrow_and_update().clone();
                 serde_json::to_string(&status).expect("a status is plain data")
             }
+            Some(answer) = wire.answers.recv(), if told => answer,
             _ = ping.tick() => "ping".into(),
             _ = added.notified(), if unanswered.is_none() => continue,
             _ = sleep_until(heard_at + SILENCE) => return End::Lost("silent".into()),
@@ -230,13 +266,22 @@ async fn session(
                 }
                 heard_at = Instant::now();
                 *heard = true;
-                if let (Some(seq), Some(journal)) = (acknowledged(&message), journal)
-                    && unanswered == Some(seq)
-                {
-                    if let Err(e) = journal.lock().unwrap().taken(seq) {
-                        return journal_failed(&e);
+                let text = message.as_text().unwrap_or_default();
+                let frame: Value = serde_json::from_str(text).unwrap_or_default();
+                match frame["type"].as_str() {
+                    Some("handover_ack") => {
+                        let seq = frame["seq"].as_i64();
+                        if let Some(seq) = seq.filter(|_| seq == unanswered) {
+                            if let Err(e) = journal.lock().unwrap().taken(seq) {
+                                return journal_failed(&e);
+                            }
+                            unanswered = None;
+                        }
                     }
-                    unanswered = None;
+                    Some("send" | "read") => {
+                        let _ = wire.asked.send((connection, frame));
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -293,14 +338,6 @@ async fn send(socket: &mut Socket, frame: String) -> Result<(), End> {
         Ok(Err(e)) => Err(lost(&e)),
         Err(_) => Err(End::Lost("silent".into())),
     }
-}
-
-/// The `seq` of a `handover_ack`. Any other frame is ignored.
-fn acknowledged(message: &Message) -> Option<i64> {
-    let frame: Value = serde_json::from_str(message.as_text()?).ok()?;
-    (frame["type"] == "handover_ack")
-        .then(|| frame["seq"].as_i64())
-        .flatten()
 }
 
 fn journal_failed(e: &rusqlite::Error) -> End {
@@ -375,7 +412,7 @@ mod tests {
         }
     }
 
-    fn http(status: &str, body: &str) -> String {
+    fn http_answer(status: &str, body: &str) -> String {
         let length = body.len();
         format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nLocation: /elsewhere\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
@@ -411,6 +448,22 @@ mod tests {
         }
     }
 
+    fn wire() -> (
+        Wire,
+        mpsc::UnboundedReceiver<(u64, Value)>,
+        mpsc::UnboundedSender<String>,
+    ) {
+        let (asked, asks) = mpsc::unbounded_channel();
+        let (answer, answers) = mpsc::unbounded_channel();
+        let connection = Arc::default();
+        let wire = Wire {
+            asked,
+            connection,
+            answers,
+        };
+        (wire, asks, answer)
+    }
+
     fn journal() -> Arc<Mutex<Journal>> {
         Arc::new(Mutex::new(Journal::open(Path::new(":memory:")).unwrap()))
     }
@@ -435,16 +488,16 @@ mod tests {
         let (product, inbox) = Product::new().await;
         let address = inbox.url.replace("/agents/a1", "/");
         let body = json!({"url": inbox.url, "token": "t"}).to_string();
-        let paired = pair_with(&product, &address, http("200 OK", &body)).await;
+        let paired = pair_with(&product, &address, http_answer("200 OK", &body)).await;
         let paired = paired.ok().unwrap();
         assert_eq!((paired.url, paired.token), (inbox.url, "t".into()));
 
         // The token goes to the address the person typed, and nowhere else.
         let elsewhere = r#"{"url": "https://other.example/a1", "token": "t"}"#;
         for (answer, error) in [
-            (http("403 Forbidden", ""), PairError::Refused),
-            (http("307 Temporary Redirect", ""), PairError::Answer),
-            (http("200 OK", elsewhere), PairError::Answer),
+            (http_answer("403 Forbidden", ""), PairError::Refused),
+            (http_answer("307 Temporary Redirect", ""), PairError::Answer),
+            (http_answer("200 OK", elsewhere), PairError::Answer),
         ] {
             let refused = pair_with(&product, &address, answer).await;
             assert_eq!(refused.err(), Some(error));
@@ -478,7 +531,7 @@ mod tests {
         let journal = journal();
         let (_status, statuses) = watch::channel(Status::default());
         journal.lock().unwrap().record(vec![receipt("A")]).unwrap();
-        let serving = serve(&inbox, statuses, Some(journal.clone()));
+        let serving = serve(&inbox, statuses, journal.clone(), wire().0);
         let test = async {
             let mut socket = product.accept().await;
             assert_eq!(frame(&mut socket).await["type"], "status");
@@ -532,8 +585,50 @@ mod tests {
             assert_eq!(frame(&mut socket).await["whatsapp"], "connected");
         };
         tokio::select! {
-            _ = serve(&inbox, statuses, None) => panic!("the pairing was not revoked"),
+            _ = serve(&inbox, statuses, journal(), wire().0) => panic!("the pairing was not revoked"),
             _ = test => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_is_passed_on_and_a_waiting_answer_follows_status() {
+        let (product, inbox) = Product::new().await;
+        let (_status, statuses) = watch::channel(Status::default());
+        let (wire, mut asks, answer) = wire();
+        // An answer from before this connection still waits for `status`.
+        answer.send(r#"{"type":"send_result"}"#.into()).unwrap();
+        let test = async {
+            let mut socket = product.accept().await;
+            assert_eq!(frame(&mut socket).await["type"], "status");
+            assert_eq!(frame(&mut socket).await["type"], "send_result");
+            let send = r#"{"type":"send"}"#.to_string();
+            socket.send(Message::text(send)).await.unwrap();
+            let (connection, frame) = asks.recv().await.unwrap();
+            assert_eq!((connection, &frame["type"]), (1, &json!("send")));
+        };
+        tokio::select! {
+            _ = serve(&inbox, statuses, journal(), wire) => panic!("the pairing was not revoked"),
+            _ = test => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_only_taken_when_it_is_the_one_named() {
+        let (product, inbox) = Product::new().await;
+        // SHA-256 of "test".
+        let id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let inbox = Arc::new(inbox);
+        for (answer, file) in [
+            (http_answer("200 OK", "test"), Some(b"test".to_vec())),
+            (http_answer("200 OK", "tesT"), None),
+            (http_answer("404 Not Found", "test"), None),
+        ] {
+            let from = inbox.clone();
+            let fetching = tokio::task::spawn_blocking(move || from.file(id));
+            let request = product.answer(answer).await;
+            assert!(request.starts_with(&format!("GET /agents/a1/media/{id} ")));
+            assert!(request.contains("Bearer made-up-token"));
+            assert_eq!(fetching.await.unwrap(), file);
         }
     }
 
@@ -541,15 +636,15 @@ mod tests {
     async fn a_revoked_token_ends_it() {
         let (product, inbox) = Product::new().await;
         let (_status, statuses) = watch::channel(Status::default());
-        let refuse = product.answer(http("401 Unauthorized", ""));
-        tokio::join!(serve(&inbox, statuses.clone(), None), refuse);
+        let refuse = product.answer(http_answer("401 Unauthorized", ""));
+        tokio::join!(serve(&inbox, statuses.clone(), journal(), wire().0), refuse);
 
         let close = async {
             let mut socket = product.accept().await;
             let code = CloseCode::try_from(REVOKED).unwrap();
             let _ = socket.send(Message::close(Some(code), "")).await;
         };
-        tokio::join!(serve(&inbox, statuses, None), close);
+        tokio::join!(serve(&inbox, statuses, journal(), wire().0), close);
     }
 
     #[tokio::test]
@@ -569,7 +664,7 @@ mod tests {
             assert!(started.elapsed() >= SILENCE);
         };
         tokio::select! {
-            _ = serve(&inbox, statuses, None) => panic!("the pairing was not revoked"),
+            _ = serve(&inbox, statuses, journal(), wire().0) => panic!("the pairing was not revoked"),
             _ = test => {}
         }
     }

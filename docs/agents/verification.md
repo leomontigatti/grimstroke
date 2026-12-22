@@ -95,6 +95,16 @@ against a fake that answers `/pair` writes `product.json`, exit 0, and `run` in 
 directory with no session then connects to that `url` and touches no WhatsApp.
 With a session, `run` connects to WhatsApp: the owner's run.
 
+### Sends from the product
+
+Paths: `src/sender.rs`, `src/main.rs` (`Number`), `src/journal.rs` (`sent`,
+`contact`).
+
+The tests play WhatsApp: one send per `message_id`, `unknown` after a cut, what is
+refused, the spacing. On a real number, the owner's run: a text, a photo, a document
+and a voice note each arrive once and answer `sent`; a `read` turns the ticks blue
+on the customer's side.
+
 ### Link, send and stop
 
 Paths: `src/main.rs` (`cmd_link`, `cmd_send`, `handle_event`), `src/logic.rs`

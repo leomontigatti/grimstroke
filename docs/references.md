@@ -186,6 +186,8 @@ In the agent:
    send. Missing typing is a ban signal in WhatsApp's own paper. (high that it
    matters, timings tunable)
 5. Space sends per number and queue bursts. (medium; thresholds are folklore)
+   `run` sends one at a time and rests 2 to 6 seconds after each, at random, before
+   the next one's typing.
 6. Exactly one live connection per session; capped backoff; few re-links per
    day. (medium)
 7. Stay offline (no "online" presence), and ignore groups, status, broadcasts

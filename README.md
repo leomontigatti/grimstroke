@@ -79,9 +79,10 @@ grimstroke send produced an echo whose `wamid` carries our id
 ([the coexistence echo test](docs/references.md#the-coexistence-echo-test)).
 Receive
 mode writes the number's one-to-one chats to `journal.sqlite` whenever a command
-is connected, and `run` hands them to the product it is paired with. The rest of
-the [contract](docs/contract.md) comes next (files, linking and sending from the
-product), with the daemon shape in
+is connected, and `run` hands them to the product it is paired with and
+sends what the product asks. The rest of
+the [contract](docs/contract.md) comes next (files to the product, and linking from
+it), with the daemon shape in
 [references](docs/references.md#the-shape-to-grow-into).
 
 ```sh
