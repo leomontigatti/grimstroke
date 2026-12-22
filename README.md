@@ -105,7 +105,7 @@ connects refused).
 ## Install on Windows, by hand
 
 Needs no administrator. The program is not signed, so SmartScreen may warn about it, and
-a computer with Smart App Control on refuses it: look first under Windows Security, App &
+a computer with Smart App Control on may refuse it: look first under Windows Security, App &
 browser control, Smart App Control.
 
 1. On the office computer, download `grimstroke.exe` and `grimstroke.exe.sha256` from the
@@ -116,6 +116,9 @@ browser control, Smart App Control.
    ```powershell
    (Get-FileHash grimstroke.exe).Hash -eq (-split (Get-Content grimstroke.exe.sha256))[0]
    ```
+
+   Only then take off the mark Windows puts on a download, or a warning can hold
+   grimstroke back at sign-in: `Unblock-File grimstroke.exe`.
 
    To build it instead, on a computer with Rust and the MSVC Build Tools, run
    `cargo build --release --locked`. It makes `target\release\grimstroke.exe`.
@@ -151,7 +154,7 @@ Later, set both variables of step 3 again in the new window, then:
 
 - **To end it**: `taskkill /IM grimstroke.exe /F`, which ends every grimstroke on the
   computer. What is on disk survives that.
-- **To update it**: end it, replace `grimstroke.exe`, and run `& $g --dir $d start`.
+- **To update it**: do step 1 again, end it, replace `grimstroke.exe`, and run `& $g --dir $d start`.
 - **To remove it**: unlink the number from the product and wait until it says so, run
   `& $g --dir $d autostart off`, end it, and delete both folders. After a stop signal
   it no longer unlinks: remove the device on the phone, under Linked devices, instead.
