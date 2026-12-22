@@ -1,0 +1,466 @@
+//! What receive mode still has to hand over, on disk. An entry is written here
+//! before WhatsApp is told the message arrived, and leaves only when the product
+//! has it (docs/adr/0003-receive-mode-one-reader-at-a-time.md).
+
+use crate::contract::Item;
+use crate::receive::{Contact, Entry, history};
+use rusqlite::{Connection, OptionalExtension as _, Result, Transaction, params};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
+use whatsapp_rust::{HistorySyncKey, HookResult};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS item (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    json TEXT NOT NULL,
+    source BLOB
+);
+CREATE TABLE IF NOT EXISTS contact (
+    chat_id TEXT PRIMARY KEY,
+    lid TEXT UNIQUE,
+    phone TEXT UNIQUE,
+    name TEXT
+);
+CREATE TABLE IF NOT EXISTS history (
+    chat TEXT, sender TEXT, id TEXT,
+    notification BLOB, -- null once its messages are here
+    PRIMARY KEY (chat, sender, id)
+);
+CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+pub struct Journal {
+    db: Connection,
+}
+
+impl Journal {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::with(Connection::open(path)?)
+    }
+
+    fn with(db: Connection) -> Result<Self> {
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Self { db })
+    }
+
+    pub fn receive(&self) -> Result<bool> {
+        let value: Option<String> = self
+            .db
+            .query_row(
+                "SELECT value FROM setting WHERE name = 'receive'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(value.as_deref() == Some("on"))
+    }
+
+    pub fn set_receive(&self, on: bool) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO setting VALUES ('receive', ?1)",
+            [if on { "on" } else { "off" }],
+        )?;
+        Ok(())
+    }
+
+    /// Writes every entry, or none.
+    pub fn record(&mut self, entries: Vec<Entry>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        write(&tx, entries)?;
+        tx.commit()
+    }
+
+    /// Keeps a history notification until its messages are here. One already settled
+    /// stays settled: a replay announces it again.
+    pub fn expect_history(&self, key: &HistorySyncKey, notification: &[u8]) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO history VALUES (?1, ?2, ?3, ?4)",
+            params![key.chat, key.sender, key.id, notification],
+        )?;
+        Ok(())
+    }
+
+    fn expects_history(&self, key: &HistorySyncKey) -> Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history WHERE chat = ?1 AND sender = ?2 AND id = ?3
+                AND notification IS NOT NULL)",
+            [&key.chat, &key.sender, &key.id],
+            |r| r.get(0),
+        )
+    }
+
+    fn settle_history(&self, key: &HistorySyncKey) -> Result<()> {
+        self.db.execute(
+            "UPDATE history SET notification = NULL WHERE chat = ?1 AND sender = ?2 AND id = ?3",
+            [&key.chat, &key.sender, &key.id],
+        )?;
+        Ok(())
+    }
+
+    /// The notifications whose messages never came: a crash cut them off.
+    pub fn unfinished_history(&self) -> Result<Vec<(HistorySyncKey, Vec<u8>)>> {
+        self.db
+            .prepare(
+                "SELECT chat, sender, id, notification FROM history WHERE notification IS NOT NULL",
+            )?
+            .query_map([], |r| {
+                let [chat, sender, id]: [String; 3] = [r.get(0)?, r.get(1)?, r.get(2)?];
+                Ok((HistorySyncKey::new(chat, sender, id), r.get(3)?))
+            })?
+            .collect()
+    }
+
+    pub fn waiting(&self) -> Result<i64> {
+        self.db
+            .query_row("SELECT COUNT(*) FROM item", [], |r| r.get(0))
+    }
+}
+
+/// Writes a history chunk's messages, then settles its notification. Locks for one
+/// chat at a time, so new messages do not wait for the whole chunk. Returns how
+/// many chats could not be read; asking again would bring the same bytes. One
+/// import runs at a time: a replay and WhatsApp's own delivery can overlap, and the
+/// second must find the notification settled.
+pub fn import_history(
+    journal: &Mutex<Journal>,
+    key: &HistorySyncKey,
+    compressed: &[u8],
+) -> HookResult<usize> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    if !journal.lock().unwrap().expects_history(key)? {
+        return Ok(0);
+    }
+    let mut chats = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
+    while let Some(conversation) = chats.next_conversation()? {
+        let entries = history(&conversation);
+        journal.lock().unwrap().record(entries)?;
+        // The lock is not fair: leave a new message time to take it.
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    journal.lock().unwrap().settle_history(key)?;
+    Ok(chats.skipped_conversations())
+}
+
+fn write(tx: &Transaction, entries: Vec<Entry>) -> Result<()> {
+    for mut entry in entries {
+        let (chat_id, chats) = meet(tx, &entry)?;
+        for chat in chats {
+            insert(tx, &chat, None)?;
+        }
+        entry.item.set_chat_id(&chat_id);
+        insert(tx, &entry.item, entry.source.as_deref())?;
+    }
+    Ok(())
+}
+
+fn insert(tx: &Transaction, item: &Item, source: Option<&[u8]>) -> Result<()> {
+    let json = serde_json::to_string(item).expect("items are plain data");
+    tx.prepare_cached("INSERT INTO item (json, source) VALUES (?1, ?2)")?
+        .execute(params![json, source])?;
+    Ok(())
+}
+
+/// Merges what an entry says about its contact into what is known. Returns the
+/// contact's id, and a `chat` item for each contact the product must learn about.
+/// History only fills gaps: it can be older than what is known.
+fn meet(tx: &Transaction, entry: &Entry) -> Result<(String, Vec<Item>)> {
+    let contact = &entry.contact;
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let known: Vec<Row> = tx
+        .prepare_cached(
+            "SELECT chat_id, lid, phone, name FROM contact WHERE lid = ?1 OR phone = ?2",
+        )?
+        .query_map(params![contact.lid, contact.phone], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<_>>()?;
+    // A row with another lid is another person, who had this phone before.
+    let (mut same, mut former): (Vec<Row>, Vec<Row>) = known
+        .into_iter()
+        .partition(|(_, lid, ..)| lid.is_none() || contact.lid.is_none() || *lid == contact.lid);
+
+    // History can pair a contact with a phone that was theirs once. When either has
+    // another partner by now, the old pairing says nothing.
+    let mut phone = contact.phone.clone();
+    let has_another = |r: &Row| r.1.is_some() && r.2.is_some() && r.2 != phone;
+    if entry.history && phone.is_some() && (!former.is_empty() || same.iter().any(has_another)) {
+        phone = None;
+        former.clear();
+        same.retain(|(_, lid, ..)| *lid == contact.lid);
+    }
+    let old = |pick: fn(&Row) -> &Option<String>| same.iter().find_map(|r| pick(r).clone());
+    let merged = Contact {
+        lid: contact.lid.clone().or_else(|| old(|r| &r.1)),
+        phone: phone.or_else(|| old(|r| &r.2)),
+    };
+    let name = newer(entry.name.clone(), old(|r| &r.3), entry.history);
+    let chat_id = merged.chat_id();
+    let row = (
+        chat_id.clone(),
+        merged.lid.clone(),
+        merged.phone.clone(),
+        name.clone(),
+    );
+    if same == [row] {
+        return Ok((chat_id, vec![]));
+    }
+    for (id, ..) in &same {
+        tx.execute("DELETE FROM contact WHERE chat_id = ?1", [id])?;
+    }
+    let mut chats = vec![];
+    for (id, _, _, name) in former {
+        tx.execute("UPDATE contact SET phone = NULL WHERE chat_id = ?1", [&id])?;
+        chats.push(Item::Chat {
+            chat_id: id,
+            phone: None,
+            name,
+            replaces: vec![],
+        });
+    }
+    tx.execute(
+        "INSERT INTO contact VALUES (?1, ?2, ?3, ?4)",
+        params![chat_id, merged.lid, merged.phone, name],
+    )?;
+    let replaces = same
+        .into_iter()
+        .map(|(id, ..)| id)
+        .filter(|id| *id != chat_id)
+        .collect();
+    chats.push(Item::Chat {
+        chat_id: chat_id.clone(),
+        phone: merged.phone,
+        name,
+        replaces,
+    });
+    Ok((chat_id, chats))
+}
+
+fn newer(said: Option<String>, known: Option<String>, history: bool) -> Option<String> {
+    if history {
+        known.or(said)
+    } else {
+        said.or(known)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{Content, MessageRef};
+    use serde_json::{Value, json};
+    use whatsapp_rust::prelude::MessageBuilderExt as _;
+    use whatsapp_rust::waproto::protobuf::{Message as _, MessageField};
+    use whatsapp_rust::waproto::whatsapp as wa;
+
+    fn journal() -> Journal {
+        Journal::with(Connection::open_in_memory().unwrap()).unwrap()
+    }
+    fn entry(lid: Option<&str>, phone: Option<&str>, id: &str) -> Entry {
+        Entry {
+            contact: Contact {
+                lid: lid.map(Into::into),
+                phone: phone.map(Into::into),
+            },
+            name: None,
+            history: false,
+            item: Item::Message {
+                message: MessageRef {
+                    chat_id: String::new(),
+                    from_me: false,
+                    message_id: id.into(),
+                },
+                at: 1,
+                history: false,
+                content: Content::Text {
+                    text: "x".into(),
+                    truncated: false,
+                },
+            },
+            source: None,
+        }
+    }
+    fn items(journal: &Journal) -> Vec<Value> {
+        journal
+            .db
+            .prepare("SELECT json FROM item ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|j| serde_json::from_str(&j.unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_chat_is_announced_once_before_its_first_message() {
+        let mut j = journal();
+        let phone = Some("5491112345678");
+        j.record(vec![
+            entry(Some("1"), phone, "A"),
+            entry(Some("1"), None, "B"),
+        ])
+        .unwrap();
+        let got = items(&j);
+        assert_eq!(
+            got[0],
+            json!({"type": "chat", "chat_id": "lid:1", "phone": "5491112345678",
+                   "name": null, "replaces": []})
+        );
+        let ids: Vec<_> = got[1..].iter().map(|i| &i["message_id"]).collect();
+        assert_eq!(ids, ["A", "B"]);
+    }
+
+    #[test]
+    fn learning_the_lid_of_a_known_phone_replaces_its_chat() {
+        let mut j = journal();
+        let phone = Some("5491112345678");
+        j.record(vec![entry(None, phone, "A")]).unwrap();
+        j.record(vec![entry(Some("1"), phone, "B")]).unwrap();
+        // The phone alone still leads to the same chat.
+        j.record(vec![entry(None, phone, "C")]).unwrap();
+        let got = items(&j);
+        assert_eq!(got[2]["chat_id"], "lid:1");
+        assert_eq!(got[2]["replaces"], json!(["pn:5491112345678"]));
+        assert_eq!((got.len(), &got[4]["chat_id"]), (5, &json!("lid:1")));
+    }
+
+    #[test]
+    fn a_phone_given_to_someone_else_is_not_the_same_chat() {
+        let mut j = journal();
+        let phone = Some("5491112345678");
+        j.record(vec![entry(Some("1"), phone, "A")]).unwrap();
+        j.record(vec![entry(Some("2"), phone, "B")]).unwrap();
+        j.record(vec![entry(Some("1"), None, "C")]).unwrap();
+        let got = items(&j);
+        // The former owner is announced without the phone, the new one with it.
+        assert_eq!(
+            (&got[2]["chat_id"], &got[2]["phone"]),
+            (&json!("lid:1"), &Value::Null)
+        );
+        assert_eq!(
+            (&got[3]["chat_id"], &got[3]["phone"], &got[3]["replaces"]),
+            (&json!("lid:2"), &json!("5491112345678"), &json!([]))
+        );
+        assert_eq!(got.last().unwrap()["chat_id"], "lid:1");
+    }
+
+    #[test]
+    fn history_does_not_merge_a_contact_into_their_former_phone() {
+        let mut j = journal();
+        j.record(vec![
+            entry(Some("1"), Some("5491187654321"), "A"),
+            entry(None, Some("5491112345678"), "B"),
+        ])
+        .unwrap();
+        let mut old = entry(Some("1"), Some("5491112345678"), "C");
+        old.history = true;
+        j.record(vec![old]).unwrap();
+        let got = items(&j);
+        // No new `chat` item: nothing was learnt, and nothing was replaced.
+        assert_eq!((got.len(), &got[4]["chat_id"]), (5, &json!("lid:1")));
+        j.record(vec![entry(None, Some("5491112345678"), "D")])
+            .unwrap();
+        assert_eq!(items(&j)[5]["chat_id"], "pn:5491112345678");
+    }
+
+    #[test]
+    fn history_does_not_give_a_phone_back_to_its_former_owner() {
+        let mut j = journal();
+        let phone = Some("5491112345678");
+        j.record(vec![entry(Some("2"), phone, "A")]).unwrap();
+        let mut old = entry(Some("1"), phone, "B");
+        old.history = true;
+        j.record(vec![old]).unwrap();
+        j.record(vec![entry(None, phone, "C")]).unwrap();
+        assert_eq!(items(&j).last().unwrap()["chat_id"], "lid:2");
+    }
+
+    /// A chunk as the phone uploads it: one chat, newest message first, and a group.
+    fn chunk() -> Vec<u8> {
+        use std::io::Write as _;
+        use wa::web_message_info::Status;
+        let message = |id: &str, from_me, at, text: &str| {
+            let mut key = wa::MessageKey::default();
+            key.id = Some(id.into());
+            key.from_me = Some(from_me);
+            let mut info = wa::WebMessageInfo::default();
+            info.key = MessageField::some(key);
+            info.message = MessageField::some(wa::Message::text(text.to_string()));
+            info.message_timestamp = Some(at);
+            // The contact's name changed over time; ours is never theirs.
+            info.push_name = Some(if from_me { "Us" } else { text }.into());
+            info.status = from_me.then_some(Status::READ);
+            let mut entry = wa::HistorySyncMsg::default();
+            entry.message = MessageField::some(info);
+            entry
+        };
+        let chat = |id: &str| {
+            let mut chat = wa::Conversation::default();
+            chat.id = id.into();
+            chat.messages = vec![
+                message("C", true, 30, "third"),
+                message("B", false, 20, "second"),
+                message("A", false, 10, "first"),
+            ];
+            chat
+        };
+        let mut sync = wa::HistorySync::default();
+        sync.conversations = vec![chat("123456789@lid"), chat("120363000000000000@g.us")];
+        let mut zlib = flate2::write::ZlibEncoder::new(vec![], Default::default());
+        zlib.write_all(&sync.encode_to_vec()).unwrap();
+        zlib.finish().unwrap()
+    }
+
+    #[test]
+    fn a_history_notification_waits_for_its_messages() {
+        let journal = Mutex::new(journal());
+        let key = HistorySyncKey::new("c", "s", "i");
+        let unfinished = || journal.lock().unwrap().unfinished_history().unwrap();
+        journal.lock().unwrap().expect_history(&key, b"n").unwrap();
+        // A chunk that cannot be read settles nothing and writes nothing.
+        assert!(import_history(&journal, &key, b"not zlib").is_err());
+        assert_eq!(unfinished(), [(key.clone(), b"n".to_vec())]);
+        assert_eq!(journal.lock().unwrap().waiting().unwrap(), 0);
+
+        assert_eq!(import_history(&journal, &key, &chunk()).unwrap(), 0);
+        assert!(unfinished().is_empty());
+        // Settled: a second copy of the same chunk adds nothing.
+        journal.lock().unwrap().expect_history(&key, b"n").unwrap();
+        import_history(&journal, &key, &chunk()).unwrap();
+        let j = journal.into_inner().unwrap();
+        // The contact's newest name in the chunk, announced once.
+        assert_eq!(items(&j)[0]["name"], "second");
+        let got: Vec<_> = items(&j)
+            .iter()
+            .map(|i| (i["type"].clone(), i["text"].clone(), i["status"].clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (json!("chat"), Value::Null, Value::Null),
+                (json!("message"), json!("first"), Value::Null),
+                (json!("message"), json!("second"), Value::Null),
+                (json!("message"), json!("third"), Value::Null),
+                (json!("receipt"), Value::Null, json!("read")),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_was_written_survives_a_restart() {
+        let path = std::env::temp_dir().join(format!("grimstroke-j-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut j = Journal::open(&path).unwrap();
+        j.set_receive(true).unwrap();
+        j.record(vec![entry(Some("1"), None, "A")]).unwrap();
+        drop(j);
+        let j = Journal::open(&path).unwrap();
+        assert!(j.receive().unwrap());
+        assert_eq!(items(&j)[1]["message_id"], "A");
+        drop(j);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
