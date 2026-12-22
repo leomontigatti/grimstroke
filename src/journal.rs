@@ -78,6 +78,8 @@ pub struct Journal {
     pub added: Arc<Notify>,
     /// Told when there are new files to fetch.
     pub files_added: Arc<Notify>,
+    /// Held by every import under way.
+    pub imports: Arc<()>,
 }
 
 /// A file the product has yet to get, as one message names it.
@@ -88,8 +90,8 @@ pub struct WaitingFile {
     /// Whether the product has its message: only then does it take the file.
     pub acked: bool,
     pub mime: String,
-    /// Its bytes on this disk: 0 when it is still to be fetched.
-    pub kept: i64,
+    /// Its size on this disk; nothing when it is still to be fetched.
+    pub kept: Option<i64>,
 }
 
 /// The oldest items, as the JSON the product gets.
@@ -111,6 +113,7 @@ impl Journal {
             db,
             added: Arc::default(),
             files_added: Arc::default(),
+            imports: Arc::default(),
         })
     }
 
@@ -268,7 +271,7 @@ impl Journal {
     pub fn waiting_files(&self) -> Result<Vec<WaitingFile>> {
         self.db
             .prepare_cached(
-                "SELECT copy, media_id, history, mime, coalesce(length(file), 0),
+                "SELECT copy, media_id, history, mime, length(file),
                         NOT EXISTS (SELECT 1 FROM item WHERE seq = media.item)
                  FROM media ORDER BY copy",
             )?
@@ -342,6 +345,9 @@ impl Journal {
             .prepare(TO_FETCH)?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
         for media_id in ids {
             tx.execute("DELETE FROM media WHERE media_id = ?1", [&media_id])?;
             let reason = Unavailable::Failed;
@@ -424,6 +430,11 @@ impl Journal {
             .collect()
     }
 
+    /// Whether history is still being written.
+    pub fn importing(&self) -> bool {
+        Arc::strong_count(&self.imports) > 1
+    }
+
     /// How much the product has yet to take: items, and files of those it took.
     pub fn waiting(&self) -> Result<i64> {
         self.db.query_row(
@@ -445,6 +456,7 @@ pub fn import_history(
     compressed: &[u8],
 ) -> HookResult<usize> {
     static ONE: Mutex<()> = Mutex::new(());
+    let _importing = journal.lock().unwrap().imports.clone();
     let _one = ONE.lock().unwrap();
     if !journal.lock().unwrap().expects_history(key)? {
         return Ok(0);

@@ -93,7 +93,7 @@ pub async fn run(
         retries.retain(|copy, _| copies.contains(copy));
         let file = next(files, &retries, fetch, now);
         // Nothing overtakes it during the rest: an upload can take long.
-        let Some(file) = file.filter(|f| f.kept > 0 || now >= next_fetch) else {
+        let Some(file) = file.filter(|f| f.kept.is_some() || now >= next_fetch) else {
             let times = retries.values().map(|r| r.at).chain([next_fetch]);
             let wake = times.filter(|at| *at > now).min();
             tokio::select! {
@@ -150,7 +150,7 @@ fn next(
     fetch: Fetch,
     now: Instant,
 ) -> Option<WaitingFile> {
-    let room = files.iter().map(|f| f.kept).sum::<i64>() < MAX_KEPT;
+    let room = files.iter().filter_map(|f| f.kept).sum::<i64>() < MAX_KEPT;
     let ids = |of: fn(&&WaitingFile) -> bool| -> HashSet<String> {
         files
             .iter()
@@ -158,9 +158,9 @@ fn next(
             .map(|f| f.media_id.clone())
             .collect()
     };
-    let (kept, acked) = (ids(|f| f.kept > 0), ids(|f| f.acked));
+    let (kept, acked) = (ids(|f| f.kept.is_some()), ids(|f| f.acked));
     let can_go = |f: &WaitingFile| {
-        if f.kept > 0 {
+        if f.kept.is_some() {
             return acked.contains(&f.media_id);
         }
         let may = fetch == Fetch::All || (fetch == Fetch::Acked && f.acked);
@@ -473,6 +473,15 @@ mod tests {
         assert_eq!(test.journal.lock().unwrap().files_to_fetch().unwrap(), 0);
         test.take();
         assert_eq!(test.after(60).await, ["put a image/jpeg 4"]);
+        assert_eq!(test.waiting(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_file_is_kept_like_any_other() {
+        let test = Test::new(vec![Fetched::File(vec![])], vec![Put::Later]);
+        test.photos(&[("a", false)]);
+        let put = "put a image/jpeg 0";
+        assert_eq!(test.after(60).await, ["fetch a", put, put]);
         assert_eq!(test.waiting(), 0);
     }
 

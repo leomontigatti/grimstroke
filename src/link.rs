@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout_at};
 
 /// How often an end looks whether what it waits for is done.
 const LOOK: Duration = Duration::from_secs(2);
@@ -96,16 +96,20 @@ impl<D: Device> Life<D> {
     async fn live(&mut self) -> rusqlite::Result<bool> {
         let event = self.next().await;
         let linked = matches!(self.whatsapp(), WhatsApp::Connecting | WhatsApp::Connected);
-        match event {
+        let written = match event {
             Event::Link { receive } if self.whatsapp() == WhatsApp::Unlinked => {
-                self.link(receive).await?;
+                self.link(receive).await
             }
-            Event::Unlink if linked => self.end(Ending::Unlink)?,
-            Event::LoggedOut if linked => self.end(Ending::LoggedOut)?,
+            Event::Unlink if linked => self.end(Ending::Unlink),
+            Event::LoggedOut if linked => self.end(Ending::LoggedOut),
             Event::Over => return Ok(self.over().await),
-            Event::Link { .. } | Event::Unlink | Event::LoggedOut => {}
+            Event::Link { .. } | Event::Unlink | Event::LoggedOut => Ok(()),
+        };
+        if written.is_err() {
+            // Nobody says it twice.
+            self.pending.push_front(event);
         }
-        Ok(true)
+        written.map(|()| true)
     }
 
     /// Whether to go on: after a stop, the product is still told.
@@ -122,13 +126,21 @@ impl<D: Device> Life<D> {
             ..Default::default()
         });
         info("linking", json!({"receive": receive}));
-        let linked = self.device.link(receive).await;
-        // What the product asked meanwhile is ignored.
-        while let Ok(event) = self.events.try_recv() {
-            if matches!(event, Event::LoggedOut | Event::Over) {
-                self.pending.push_back(event);
+        let device = self.device.clone();
+        let mut linking = std::pin::pin!(device.link(receive));
+        let linked = loop {
+            tokio::select! {
+                biased;
+                Some(event) = self.events.recv() => {
+                    // Until a phone has scanned, what the product asks is ignored.
+                    let asked = matches!(event, Event::Link { .. } | Event::Unlink);
+                    if !asked || self.whatsapp() != WhatsApp::Linking {
+                        self.pending.push_back(event);
+                    }
+                }
+                linked = &mut linking => break linked,
             }
-        }
+        };
         if let Err(reason) = linked {
             info("not linked", json!({"reason": reason}));
             self.forget(Some(reason)).await;
@@ -167,8 +179,7 @@ impl<D: Device> Life<D> {
                 continue;
             }
             if self.device.unlink().await {
-                self.end(Ending::Unlinked)?;
-                return Ok(true);
+                return self.let_go().map(|()| true);
             }
             let Some(wait) = waits.next() else {
                 return Ok(self.over().await);
@@ -176,28 +187,50 @@ impl<D: Device> Life<D> {
             if let Some(go_on) = self.wait(Duration::from_secs(wait)).await? {
                 return Ok(go_on);
             }
+            if self.whatsapp() == WhatsApp::Stopped {
+                return Ok(self.over().await);
+            }
             self.device.connect().await;
         }
     }
 
-    /// Waits this long, unless WhatsApp ends it first: then whether to go on.
+    /// Waits this long, unless WhatsApp ends it first: then whether to go on. The
+    /// product asking again changes nothing.
     async fn wait(&mut self, time: Duration) -> rusqlite::Result<Option<bool>> {
-        match timeout(time, self.next()).await {
-            Ok(Event::LoggedOut) => {
-                self.end(Ending::Unlinked)?;
-                Ok(Some(true))
+        let until = Instant::now() + time;
+        loop {
+            match timeout_at(until, self.next()).await {
+                Ok(Event::LoggedOut) => return self.let_go().map(|()| Some(true)),
+                Ok(Event::Over) => return Ok(Some(self.over().await)),
+                Ok(Event::Link { .. } | Event::Unlink) => {}
+                Err(_) => return Ok(None),
             }
-            Ok(Event::Over) => Ok(Some(self.over().await)),
-            Ok(Event::Link { .. } | Event::Unlink) | Err(_) => Ok(None),
         }
+    }
+
+    /// The device is off the phone, as asked.
+    fn let_go(&mut self) -> rusqlite::Result<()> {
+        let written = self.end(Ending::Unlinked);
+        if written.is_err() {
+            self.pending.push_front(Event::LoggedOut);
+        }
+        written
     }
 
     /// The phone has let go: the product takes the rest, then nothing is left here.
     async fn finish(&mut self, ending: Ending) -> rusqlite::Result<bool> {
         self.unlinking(ending);
         self.device.disconnect().await;
-        self.journal.lock().unwrap().give_up_files()?;
-        while self.journal.lock().unwrap().waiting()? > 0 {
+        loop {
+            {
+                let mut journal = self.journal.lock().unwrap();
+                // This first. What an import still brings cannot be fetched either.
+                let importing = journal.importing();
+                journal.give_up_files()?;
+                if !importing && journal.waiting()? == 0 {
+                    break;
+                }
+            }
             sleep(LOOK).await;
         }
         let reason = (ending == Ending::LoggedOut).then_some("logged_out");
@@ -229,7 +262,7 @@ impl<D: Device> Life<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{Item, ReceiptStatus};
+    use crate::contract::{Content, Item, Media, MessageRef, ReceiptStatus};
     use crate::receive::{Contact, Entry};
     use std::path::Path;
 
@@ -239,6 +272,9 @@ mod tests {
         link: Result<(), &'static str>,
         /// How many times WhatsApp does not confirm.
         refusals: Mutex<u32>,
+        /// WhatsApp says stop while it is asked to unlink.
+        stops: bool,
+        asked_at: Mutex<Vec<Instant>>,
         status: watch::Sender<Status>,
     }
 
@@ -258,6 +294,9 @@ mod tests {
             sleep(Duration::from_secs(20)).await;
             if self.link.is_ok() {
                 self.status
+                    .send_modify(|s| s.whatsapp = WhatsApp::Connecting);
+                sleep(Duration::from_secs(5)).await;
+                self.status
                     .send_modify(|s| s.whatsapp = WhatsApp::Connected);
                 self.online(true);
             }
@@ -265,7 +304,12 @@ mod tests {
         }
         async fn unlink(&self) -> bool {
             self.note("unlink");
+            self.asked_at.lock().unwrap().push(Instant::now());
             self.online(false);
+            if self.stops {
+                self.status.send_modify(|s| s.whatsapp = WhatsApp::Stopped);
+                return false;
+            }
             let mut refusals = self.refusals.lock().unwrap();
             let refused = *refusals > 0;
             *refusals = refusals.saturating_sub(1);
@@ -298,6 +342,27 @@ mod tests {
         Arc::new(Mutex::new(journal))
     }
 
+    /// A journal on disk, deleted at the end.
+    struct Disk(std::path::PathBuf);
+
+    impl Disk {
+        fn new(name: &str) -> Self {
+            let name = format!("grimstroke-link-{name}-{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+        fn journal(&self) -> Arc<Mutex<Journal>> {
+            Arc::new(Mutex::new(Journal::open(&self.0).unwrap()))
+        }
+    }
+
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     fn start(whatsapp: WhatsApp, journal: Arc<Mutex<Journal>>, change: fn(&mut Fake)) -> Test {
         let (status, statuses) = watch::channel(Status {
             whatsapp,
@@ -309,6 +374,8 @@ mod tests {
             did: Mutex::default(),
             link: Ok(()),
             refusals: Mutex::default(),
+            stops: false,
+            asked_at: Mutex::default(),
             status: status.clone(),
         };
         change(&mut device);
@@ -390,7 +457,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_link_nobody_scans_says_why_and_leaves_nothing() {
+    async fn a_link_nobody_scans_says_why_and_is_forgotten() {
         let test = start(WhatsApp::Unlinked, journal(), |d| {
             d.link = Err("qr_expired")
         });
@@ -412,13 +479,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_unlink_goes_on_after_a_restart() {
-        let journal = journal();
-        journal
-            .lock()
-            .unwrap()
-            .set_ending(Some(Ending::Unlink))
-            .unwrap();
-        let test = start(WhatsApp::Connecting, journal, |_| {});
+        let disk = Disk::new("restart");
+        let test = start(WhatsApp::Connected, disk.journal(), |d| {
+            d.refusals = Mutex::new(9)
+        });
+        test.tell(Event::Unlink);
+        assert_eq!(test.after(5).await, WhatsApp::Unlinking);
+        test.life.abort();
+        drop(test);
+        let test = start(WhatsApp::Connecting, disk.journal(), |_| {});
         // The phone is asked once WhatsApp is back.
         assert_eq!(test.after(60).await, WhatsApp::Unlinking);
         assert_eq!(test.did(), [""; 0]);
@@ -442,12 +511,101 @@ mod tests {
         let test = start(WhatsApp::Connected, journal(), |d| {
             d.refusals = Mutex::new(9)
         });
-        test.tell(Event::Unlink);
-        sleep(Duration::from_secs(3600)).await;
+        // However often the product asks, the tries stay as far apart.
+        for _ in 0..360 {
+            let _ = test.events.send(Event::Unlink);
+            sleep(Duration::from_secs(10)).await;
+        }
         assert!(test.life.is_finished());
-        assert_eq!(test.did().iter().filter(|d| **d == "unlink").count(), 4);
+        let asked_at = test.device.asked_at.lock().unwrap().clone();
+        let gaps = asked_at.windows(2).map(|w| (w[1] - w[0]).as_secs());
+        assert_eq!(gaps.collect::<Vec<_>>(), AGAIN);
         let ending = test.journal.lock().unwrap().ending().unwrap();
         assert_eq!(ending, Some(Ending::Unlink));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_unlinking_is_not_connected_after() {
+        let test = start(WhatsApp::Connected, journal(), |d| d.stops = true);
+        test.tell(Event::Unlink);
+        assert_eq!(test.after(3600).await, WhatsApp::Stopped);
+        assert_eq!(test.did(), ["unlink", "disconnect"]);
+        assert!(!test.life.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unlink_right_after_the_scan_counts() {
+        let test = start(WhatsApp::Unlinked, journal(), |_| {});
+        test.tell(Event::Link { receive: true });
+        assert_eq!(test.after(22).await, WhatsApp::Connecting);
+        test.tell(Event::Unlink);
+        assert_eq!(test.after(60).await, WhatsApp::Unlinked);
+        assert_eq!(test.did(), ["link", "unlink", "disconnect", "forget"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_cannot_be_written_is_not_lost() {
+        for (event, reason) in [
+            (Event::LoggedOut, Some("logged_out")),
+            (Event::Unlink, None),
+        ] {
+            let disk = Disk::new("full");
+            let test = start(WhatsApp::Connected, disk.journal(), |_| {});
+            // An unlink is written first; what WhatsApp answered is not.
+            let ending = match event {
+                Event::Unlink => "unlinked",
+                _ => "logged_out",
+            };
+            let other = rusqlite::Connection::open(&disk.0).unwrap();
+            let full = format!(
+                "CREATE TRIGGER full BEFORE INSERT ON setting WHEN NEW.value = '{ending}'
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;"
+            );
+            other.execute_batch(&full).unwrap();
+            test.tell(event);
+            assert_ne!(test.after(300).await, WhatsApp::Unlinked);
+            other.execute_batch("DROP TRIGGER full").unwrap();
+            assert_eq!(test.after(300).await, WhatsApp::Unlinked);
+            assert_eq!(test.reason().as_deref(), reason);
+            let asked = test.did().iter().filter(|d| **d == "unlink").count();
+            assert_eq!(asked, usize::from(event == Event::Unlink));
+            test.life.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_still_being_written_is_waited_for() {
+        let test = start(WhatsApp::Connected, journal(), |_| {});
+        let import = test.journal.lock().unwrap().imports.clone();
+        test.tell(Event::LoggedOut);
+        assert_eq!(test.after(60).await, WhatsApp::Unlinking);
+        let mut photo = receipt();
+        photo.item = Item::Message {
+            message: MessageRef {
+                chat_id: String::new(),
+                from_me: false,
+                message_id: "A".into(),
+            },
+            at: 1,
+            history: true,
+            content: Content::Image {
+                media: Media {
+                    media_id: "a".into(),
+                    mime: "image/jpeg".into(),
+                    size: 4,
+                },
+                text: None,
+                truncated: false,
+            },
+        };
+        photo.source = Some(b"a".as_slice().into());
+        test.journal.lock().unwrap().record(vec![photo]).unwrap();
+        drop(import);
+        assert_eq!(test.after(60).await, WhatsApp::Unlinking);
+        let batch = test.journal.lock().unwrap().batch().unwrap().unwrap();
+        assert!(batch.items.last().unwrap().contains("media_unavailable"));
+        test.journal.lock().unwrap().taken(batch.seq).unwrap();
+        assert_eq!(test.after(60).await, WhatsApp::Unlinked);
     }
 
     #[tokio::test(start_paused = true)]

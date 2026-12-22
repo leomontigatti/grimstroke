@@ -23,7 +23,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
 use whatsapp_rust::PresencePolicy;
@@ -152,7 +152,8 @@ struct State {
 
 struct Agent {
     st: Mutex<State>,
-    client: OnceLock<Arc<Client>>,
+    /// Weak: the client holds this agent, and its files stay open while it lives.
+    client: OnceLock<Weak<Client>>,
     /// Open only when the number is linked with receive on.
     journal: OnceLock<Arc<Mutex<Journal>>>,
     connected: Notify,
@@ -208,6 +209,12 @@ impl Agent {
             passkey: AtomicBool::new(false),
         })
     }
+    fn client(&self) -> Option<Arc<Client>> {
+        self.client.get()?.upgrade()
+    }
+    fn set_client(&self, client: &Arc<Client>) {
+        let _ = self.client.set(Arc::downgrade(client));
+    }
     fn t(&self) -> String {
         ms(self.st.lock().unwrap().start.unwrap().elapsed())
     }
@@ -227,11 +234,14 @@ impl Agent {
             "STOP: enforcement signal, stopping and refusing further connects",
             json!({"reason": reason, "detail": f}),
         );
-        if let Some(c) = self.client.get() {
+        if let Some(c) = self.client() {
             c.set_auto_reconnect(false);
         }
         set_stopped(&self.status, reason);
-        self.tell_run(link::Event::Over);
+        // Even while being shut down: a stop is never missed.
+        if let Some(run) = &self.run {
+            let _ = run.send(link::Event::Over);
+        }
         EXIT.store(EXIT_STOP, Ordering::SeqCst);
         // wake every waiter so the command unwinds and shuts down
         for n in [
@@ -277,7 +287,7 @@ impl Agent {
         }
     }
     fn no_reconnect(&self) {
-        if let Some(c) = self.client.get() {
+        if let Some(c) = self.client() {
             c.set_auto_reconnect(false);
         }
         self.tell_run(link::Event::Over);
@@ -418,10 +428,10 @@ impl EventHandler for Handler {
                 );
                 a.st.lock().unwrap().draining = None;
                 a.offline_done.notify_one();
-                if let Some(client) = a.client.get().cloned() {
+                if let Some(client) = a.client() {
                     let a = a.clone();
                     tokio::spawn(async move {
-                        if a.run.is_some() {
+                        if a.run.is_some() && !a.stopped.load(Ordering::SeqCst) {
                             set_unavailable(&client).await;
                         }
                         finish_history(&client, &a).await
@@ -492,9 +502,9 @@ impl EventHandler for Handler {
                     }
                 }
                 if a.run.is_some()
-                    && let Some(client) = a.client.get()
+                    && let Some(client) = a.client()
                 {
-                    let link = link_id(client);
+                    let link = link_id(&client);
                     a.status.send_modify(|s| {
                         if s.whatsapp == WhatsApp::Linking {
                             s.whatsapp = WhatsApp::Connecting;
@@ -813,6 +823,11 @@ async fn build(
             ..Default::default()
         });
     }
+    // No test reaches WhatsApp.
+    #[cfg(test)]
+    let b = b
+        .with_transport_factory(tests::NoNetwork)
+        .with_version((2, 3000, 1));
     b.build()
         .await
         .unwrap_or_else(|e| fatal("build client", json!({"err": redact(&e.to_string())})))
@@ -886,7 +901,7 @@ async fn cmd_link(args: &[String]) {
     let agent = Agent::new();
     let bot = build(&agent, code, journal_or_exit(receiving())).await;
     let client = bot.client();
-    let _ = agent.client.set(client.clone());
+    agent.set_client(&client);
     install_passkey_surface(&client, &agent).await;
     let handle = bot.spawn();
 
@@ -970,7 +985,7 @@ async fn cmd_send(args: &[String]) {
         parse_phone(target).unwrap_or_else(|e| fatal("bad phone", json!({"err": e})))
     };
     let jid = Jid::pn(phone.clone());
-    let _ = agent.client.set(client.clone());
+    agent.set_client(&client);
     let handle = bot.spawn();
 
     if !wait(&agent.connected, Duration::from_secs(30)).await
@@ -1201,14 +1216,22 @@ impl Device {
     }
 
     fn client(&self) -> Option<Arc<Client>> {
-        self.agent()?.client.get().cloned()
+        self.agent()?.client()
+    }
+
+    /// Only while that connection is the one there is: the number can have been
+    /// unlinked, and another linked, since.
+    fn on(&self, connection: u64) -> Option<(Arc<Agent>, Arc<Client>)> {
+        let agent = self.agent()?;
+        let client = agent.client()?;
+        (agent.connection.load(Ordering::SeqCst) == connection).then_some((agent, client))
     }
 
     async fn build(&self, receive: bool) -> (Arc<Agent>, Bot) {
         let agent = Agent::with(self.status.clone(), Some(self.run.clone()));
         let receiving = receive.then(|| self.journal.clone());
         let bot = build(&agent, None, receiving).await;
-        let _ = agent.client.set(bot.client());
+        agent.set_client(&bot.client());
         (agent, bot)
     }
 
@@ -1216,8 +1239,9 @@ impl Device {
         *self.now.lock().unwrap() = Some((agent, bot.spawn()));
     }
 
-    /// Goes on where the last process left it, and connects if there is a link to use.
-    async fn resume(&self, stopped: bool) -> rusqlite::Result<()> {
+    /// Goes on from what is on disk, and connects if there is a link to use. Whether
+    /// there is one, usable or not.
+    async fn resume(&self, stopped: bool) -> rusqlite::Result<bool> {
         let (receive, ending) = {
             let journal = self.journal.lock().unwrap();
             (journal.receive()?, journal.ending()?)
@@ -1229,10 +1253,13 @@ impl Device {
                 // Again, in case linking was cut off before it could.
                 self.journal.lock().unwrap().linked_to(&pn.user)?;
                 self.status.send_modify(|s| {
-                    s.whatsapp = match ending {
-                        None => WhatsApp::Connecting,
-                        Some(_) => WhatsApp::Unlinking,
-                    };
+                    if s.whatsapp != WhatsApp::Stopped {
+                        s.whatsapp = match ending {
+                            None => WhatsApp::Connecting,
+                            Some(_) => WhatsApp::Unlinking,
+                        };
+                    }
+                    s.qr = None;
                     s.link_id = Some(link_id(&client));
                     s.receive = Some(receive);
                     s.phone = Some(pn.user.to_string());
@@ -1240,16 +1267,17 @@ impl Device {
                 if !stopped && matches!(ending, None | Some(Ending::Unlink)) {
                     self.start(agent, bot);
                 }
-                return Ok(());
+                return Ok(true);
             }
         }
         let mut journal = self.journal.lock().unwrap();
         match ending {
             // The session was deleted by hand meanwhile.
-            Some(Ending::Unlink) => journal.set_ending(Some(Ending::Unlinked)),
-            Some(_) => Ok(()),
-            None => journal.give_up_files(),
+            Some(Ending::Unlink) => journal.set_ending(Some(Ending::Unlinked))?,
+            Some(_) => {}
+            None => journal.give_up_files()?,
         }
+        Ok(false)
     }
 }
 
@@ -1261,8 +1289,7 @@ impl link::Device for Device {
             return Err("link_failed");
         }
         let (agent, bot) = self.build(receive).await;
-        let client = bot.client();
-        install_passkey_surface(&client, &agent).await;
+        install_passkey_surface(&bot.client(), &agent).await;
         self.start(agent.clone(), bot);
         tokio::select! {
             _ = agent.paired.notified() => {}
@@ -1271,14 +1298,29 @@ impl link::Device for Device {
                 *agent.no_link.lock().unwrap() = "qr_expired";
             }
         }
-        // It can pair at the last moment.
-        if client.pn().is_some() {
+        // Set once it has paired.
+        if self.status.borrow().link_id.is_some() {
             return Ok(());
         }
-        if agent.passkey.load(Ordering::SeqCst) {
-            return Err("passkey_required");
+        let reason = match agent.passkey.load(Ordering::SeqCst) {
+            true => "passkey_required",
+            false => *agent.no_link.lock().unwrap(),
+        };
+        drop(agent);
+        // It can still pair until it is down, and the library can have the phone's
+        // answer without saying so. What is on disk tells.
+        link::Device::disconnect(self).await;
+        let stopped = self.status.borrow().whatsapp == WhatsApp::Stopped;
+        match self.resume(stopped).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(reason),
+            Err(e) => {
+                error("journal failed", json!({"err": sqlite_code(&e)}));
+                // As when pairing cannot be written: the next start looks again.
+                let _ = self.run.send(link::Event::Over);
+                Ok(())
+            }
         }
-        Err(*agent.no_link.lock().unwrap())
     }
 
     async fn unlink(&self) -> bool {
@@ -1317,7 +1359,12 @@ impl link::Device for Device {
         drop(agent);
         self.status.send_modify(|s| s.online = false);
         // Windows deletes no file that is still open.
-        let _ = tokio::time::timeout(Duration::from_secs(10), released.wait()).await;
+        if tokio::time::timeout(Duration::from_secs(10), released.wait())
+            .await
+            .is_err()
+        {
+            warn("the session is still open", json!({}));
+        }
     }
 
     async fn forget(&self) -> bool {
@@ -1357,8 +1404,8 @@ impl sender::Number for Number {
         }
     }
 
-    async fn typing(&self, to: &Jid, time: Duration) {
-        if let Some(client) = self.0.client() {
+    async fn typing(&self, on: u64, to: &Jid, time: Duration) {
+        if let Some((_, client)) = self.0.on(on) {
             show_typing(&client, to, time).await;
         }
     }
@@ -1421,12 +1468,13 @@ impl sender::Number for Number {
 
     async fn send(
         &self,
+        on: u64,
         to: &Jid,
         message_id: &str,
         message: whatsapp_rust::waproto::whatsapp::Message,
     ) -> SendStatus {
         let not_sent = SendStatus::failed(contract::SendError::NotSent);
-        let Some((agent, client)) = self.0.agent().zip(self.0.client()) else {
+        let Some((agent, client)) = self.0.on(on) else {
             return not_sent;
         };
         {
@@ -1476,8 +1524,8 @@ impl sender::Number for Number {
         }
     }
 
-    async fn read(&self, chat: &Jid, message_ids: &[String]) -> bool {
-        let Some(client) = self.0.client() else {
+    async fn read(&self, on: u64, chat: &Jid, message_ids: &[String]) -> bool {
+        let Some((_, client)) = self.0.on(on) else {
             return false;
         };
         let ids: Vec<&str> = message_ids.iter().map(String::as_str).collect();
@@ -1622,7 +1670,7 @@ async fn cmd_logout(args: &[String]) {
             json!({"device": pn.device}),
         );
     }
-    let _ = agent.client.set(client.clone());
+    agent.set_client(&client);
     let handle = bot.spawn();
     client.set_auto_reconnect(false);
     if !wait(&agent.connected, Duration::from_secs(30)).await {
@@ -1839,4 +1887,48 @@ fn main() {
     });
     drop(lock);
     std::process::exit(EXIT.load(Ordering::SeqCst));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::transport::{Transport, TransportError, TransportEvent, TransportFactory};
+
+    pub struct NoNetwork;
+
+    #[async_trait::async_trait]
+    impl TransportFactory for NoNetwork {
+        async fn create_transport(
+            &self,
+        ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), TransportError>
+        {
+            Err("no network".into())
+        }
+    }
+
+    /// Windows deletes no file that is still open, so an end would never finish.
+    #[tokio::test]
+    async fn a_device_that_disconnects_lets_go_of_its_session() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-device-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        DIR.set(dir.clone()).unwrap();
+        let journal = Journal::open(Path::new(":memory:")).unwrap();
+        let device = Device {
+            status: watch::Sender::default(),
+            run: mpsc::unbounded_channel().0,
+            journal: Arc::new(Mutex::new(journal)),
+            now: Mutex::default(),
+        };
+        let (agent, bot) = device.build(true).await;
+        install_passkey_surface(&bot.client(), &agent).await;
+        let released = bot.client().store_release();
+        device.start(agent, bot);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(db_path().exists());
+        link::Device::disconnect(&device).await;
+        let soon = Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, released.wait()).await.is_ok());
+        assert!(link::Device::forget(&device).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -122,9 +122,10 @@ unless `whatsapp` is `unlinked`. After `qr_expired`, a person asks again.
 grimstroke stops sending, downloads the media still to fetch, unlinks the device
 on the phone, finishes the handover and deletes the session, in that order.
 `whatsapp` is `unlinking` until all of it is done, however long WhatsApp or the
-product is away. Changing `receive` is an `unlink`, then a `link`. Ignored while
-`stopped`. A number unlinked on the phone goes through `unlinking` too, but its
-media not yet downloaded is lost, and handed over as `media_unavailable`.
+product is away. History the phone is still sending is not waited for. Changing
+`receive` is an `unlink`, then a `link`. Ignored while `stopped`. A number
+unlinked on the phone goes through `unlinking` too, but its media not yet
+downloaded is lost, and handed over as `media_unavailable`.
 
 ## Handover: from WhatsApp to the product
 
