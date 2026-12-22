@@ -116,12 +116,8 @@ impl<N: Number> Sender<N> {
         let Some(send) = Send::deserialize(frame).ok().filter(valid) else {
             return Ok(Err(SendError::Invalid));
         };
-        // An unknown chat can only come once connected.
-        if self.number.ready().await.is_none() {
-            return Ok(Err(SendError::NotSent));
-        }
-        if !self.wait_for_chat(&send.chat_id).await? {
-            return Ok(Err(SendError::UnknownChat));
+        if let Err(e) = self.find_chat(&send.chat_id).await? {
+            return Ok(Err(e));
         }
         let (media, text) = match &send.content {
             Content::Text { text, .. } => (None, text.as_str()),
@@ -165,6 +161,9 @@ impl<N: Number> Sender<N> {
             let Some(to) = self.address(&send.chat_id)? else {
                 return Ok(Err(SendError::UnknownChat));
             };
+            // As above, now for the record itself, and after any wait.
+            let not_sent = result(id, SendStatus::failed(SendError::NotSent));
+            self.journal.lock().unwrap().room_for(id, &not_sent)?;
             self.number.typing(connection, &to, typing).await;
             if self.number.ready().await != Some(connection) {
                 continue;
@@ -217,24 +216,28 @@ impl<N: Number> Sender<N> {
         self.address_in(&self.journal.lock().unwrap(), chat_id)
     }
 
-    /// Whether the chat exists. One not known yet may come with the history still
-    /// arriving.
-    async fn wait_for_chat(&self, chat_id: &str) -> rusqlite::Result<bool> {
-        let mut progress = None;
-        let mut until = Instant::now() + HISTORY;
+    /// Waits for a chat not known yet, which may come with the history still arriving.
+    /// Its time only runs while WhatsApp is connected.
+    async fn find_chat(&self, chat_id: &str) -> rusqlite::Result<Result<(), SendError>> {
+        let (mut seen, mut until) = (None, Instant::now());
         loop {
-            let (now, receive) = {
+            let Some(connection) = self.number.ready().await else {
+                return Ok(Err(SendError::NotSent));
+            };
+            let (progress, receive) = {
                 let status = self.status.borrow();
                 (status.history_progress, status.receive == Some(true))
             };
-            if now != progress {
-                (progress, until) = (now, Instant::now() + HISTORY);
+            if seen != Some((connection, progress)) {
+                (seen, until) = (Some((connection, progress)), Instant::now() + HISTORY);
             }
             // This before the chat: the last of the history can come in between.
-            let coming = now.is_some() || self.journal.lock().unwrap().history_coming()?;
-            let known = self.address(chat_id)?.is_some();
-            if known || !receive || !coming || Instant::now() >= until {
-                return Ok(known);
+            let coming = progress.is_some() || self.journal.lock().unwrap().history_coming()?;
+            if self.address(chat_id)?.is_some() {
+                return Ok(Ok(()));
+            }
+            if !receive || !coming || Instant::now() >= until {
+                return Ok(Err(SendError::UnknownChat));
             }
             sleep(Duration::from_secs(5)).await;
         }
@@ -549,7 +552,7 @@ mod tests {
         let other = rusqlite::Connection::open(&path).unwrap();
         other
             .execute_batch(
-                "CREATE TRIGGER full BEFORE INSERT ON sent WHEN NEW.result IS NOT NULL
+                "CREATE TRIGGER full BEFORE INSERT ON sent WHEN NEW.result NOT LIKE '%not_sent%'
                  BEGIN SELECT RAISE(ABORT, 'full'); END;",
             )
             .unwrap();
@@ -586,9 +589,11 @@ mod tests {
         test.put(json!({}));
         sleep(Duration::from_secs(300)).await;
         assert_eq!(test.sent(), [""; 0]);
-        other
-            .execute_batch("DROP TRIGGER full_sent; DROP TRIGGER full_setting;")
-            .unwrap();
+        // Room for a setting, and none for the record of the send.
+        other.execute_batch("DROP TRIGGER full_setting").unwrap();
+        sleep(Duration::from_secs(300)).await;
+        assert_eq!(test.sent(), [""; 0]);
+        other.execute_batch("DROP TRIGGER full_sent").unwrap();
         assert!(test.answers.recv().await.unwrap().contains("sent"));
         assert_eq!(test.sent().len(), 2);
         drop((test, other));
@@ -693,6 +698,21 @@ mod tests {
         let never = json!({"chat_id": "lid:3", "message_id": "3EB0A1B2C3D4E5F6A7B800"});
         assert_eq!(test.ask(never).await["error"], "unknown_chat");
         assert!(started.elapsed() >= 3 * HISTORY - Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chat_has_its_time_again_on_a_new_connection() {
+        let connection = Arc::<AtomicU64>::default();
+        let test = test_with(|number| number.connection = connection.clone());
+        test.journal.lock().unwrap().set_receive(true).unwrap();
+        test.put(json!({"chat_id": "lid:2"}));
+        sleep(HISTORY - Duration::from_secs(60)).await;
+        connection.fetch_add(1, Ordering::SeqCst);
+        sleep(HISTORY - Duration::from_secs(60)).await;
+        let chats = vec![chat(Some("2"), None)];
+        test.journal.lock().unwrap().record(chats).unwrap();
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(test.sent()[1], format!("{ID} to 2@lid"));
     }
 
     #[tokio::test(start_paused = true)]

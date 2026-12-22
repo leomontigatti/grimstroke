@@ -5,6 +5,7 @@
 use crate::contract::{Item, Unavailable};
 use crate::receive::{Contact, Entry, history};
 use rusqlite::{Connection, OptionalExtension as _, Result, Transaction, params};
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -80,7 +81,11 @@ pub struct Journal {
     pub files_added: Arc<Notify>,
     /// Held by every import under way.
     pub imports: Arc<()>,
+    /// The link is ending, and its last file is here: nothing more is taken in.
+    closed: Cell<bool>,
 }
+
+pub const CLOSED: &str = "the link is ending";
 
 /// A file the product has yet to get, as one message names it.
 pub struct WaitingFile {
@@ -114,6 +119,7 @@ impl Journal {
             added: Arc::default(),
             files_added: Arc::default(),
             imports: Arc::default(),
+            closed: Cell::default(),
         })
     }
 
@@ -132,6 +138,7 @@ impl Journal {
     /// The mode of a new link. History the last link was still to fetch went with it,
     /// and so did the record of what it sent.
     pub fn set_receive(&self, on: bool) -> Result<()> {
+        self.closed.set(false);
         self.db.execute_batch(
             "DELETE FROM history; DELETE FROM sent;
              DELETE FROM setting WHERE name IN ('history_since', 'ending');",
@@ -189,6 +196,16 @@ impl Journal {
         Ok(())
     }
 
+    /// The connection dropped. If the history had not had its time to begin, it has all
+    /// of it again on the next one.
+    pub fn history_cut_off(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM setting WHERE name = 'history_since' AND unixepoch() - value < 600",
+            [],
+        )?;
+        Ok(())
+    }
+
     /// Fails when nothing can be written: a full disk still reads.
     pub fn writable(&self) -> Result<()> {
         self.db.execute(
@@ -227,6 +244,33 @@ impl Journal {
             params![message_id, result],
         )?;
         Ok(())
+    }
+
+    /// Fails when a send could not be recorded. Writes it as `not_sent`, which is what
+    /// a crash here would leave, and takes it back.
+    pub fn room_for(&self, message_id: &str, not_sent: &str) -> Result<()> {
+        self.set_sent(message_id, Some(not_sent))?;
+        let delete = "DELETE FROM sent WHERE message_id = ?1";
+        self.db.execute(delete, [message_id]).map(|_| ())
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    /// Takes nothing more in, unless a file is still to be fetched. What comes later
+    /// stays on the phone, and no message is handed over without its file.
+    pub fn close_once_fetched(&self) -> Result<bool> {
+        self.closed.set(self.files_to_fetch()? == 0);
+        Ok(self.closed())
+    }
+
+    /// Records what WhatsApp brings, for it to be acked. An error leaves it there.
+    pub fn take_in(&mut self, entries: Vec<Entry>) -> HookResult<()> {
+        if self.closed() {
+            return Err(CLOSED.into());
+        }
+        Ok(self.record(entries)?)
     }
 
     /// Writes every entry, or none.
@@ -471,7 +515,7 @@ pub fn import_history(
     let mut chats = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
     while let Some(conversation) = chats.next_conversation()? {
         let entries = history(&conversation);
-        journal.lock().unwrap().record(entries)?;
+        journal.lock().unwrap().take_in(entries)?;
         // The lock is not fair: leave a new message time to take it.
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -782,27 +826,68 @@ mod tests {
         assert!(batch.items[1].contains("\"B\""));
     }
 
-    #[test]
-    fn a_file_still_waits_after_its_message_is_taken() {
-        let mut j = journal();
-        let mut photo = entry(Some("1"), None, "A");
+    fn photo(id: &str, media_id: &str) -> Entry {
+        let mut photo = entry(Some("1"), None, id);
         photo.source = Some(b"where".to_vec());
         let Item::Message { content, .. } = &mut photo.item else {
             unreachable!()
         };
         *content = Content::Image {
             media: crate::contract::Media {
-                media_id: "9f86".into(),
+                media_id: media_id.into(),
                 mime: "image/jpeg".into(),
                 size: 1,
             },
             text: None,
             truncated: false,
         };
-        j.record(vec![photo]).unwrap();
+        photo
+    }
+
+    #[test]
+    fn a_file_still_waits_after_its_message_is_taken() {
+        let mut j = journal();
+        j.record(vec![photo("A", "9f86")]).unwrap();
         let seq = j.batch().unwrap().unwrap().seq;
         j.taken(seq).unwrap();
         assert_eq!((j.batch().unwrap(), j.waiting().unwrap()), (None, 1));
+    }
+
+    #[test]
+    fn once_the_last_file_is_here_nothing_more_is_taken_in() {
+        let mut j = journal();
+        j.take_in(vec![photo("A", "a")]).unwrap();
+        assert!(!j.close_once_fetched().unwrap());
+        j.take_in(vec![photo("B", "b")]).unwrap();
+        for id in ["a", "b"] {
+            j.file_stored(id).unwrap();
+        }
+        assert!(j.close_once_fetched().unwrap());
+        let before = j.waiting().unwrap();
+        assert!(j.take_in(vec![photo("C", "c")]).is_err());
+        assert_eq!(j.waiting().unwrap(), before);
+        // The next link starts afresh.
+        j.set_receive(true).unwrap();
+        j.take_in(vec![photo("C", "c")]).unwrap();
+    }
+
+    #[test]
+    fn history_cut_off_before_it_began_has_its_time_again() {
+        let j = journal();
+        let connected_ago = |seconds: i64| {
+            let set = "INSERT OR REPLACE INTO setting VALUES ('history_since', unixepoch() - ?1)";
+            j.db.execute(set, [seconds]).unwrap();
+        };
+        connected_ago(700);
+        assert!(!j.history_coming().unwrap());
+        j.history_cut_off().unwrap();
+        assert!(!j.history_coming().unwrap());
+        connected_ago(100);
+        j.history_cut_off().unwrap();
+        // However long WhatsApp is away, the time starts at the next connection.
+        let left = "SELECT EXISTS (SELECT 1 FROM setting WHERE name = 'history_since')";
+        let left: bool = j.db.query_row(left, [], |r| r.get(0)).unwrap();
+        assert!(!left && j.history_coming().unwrap());
     }
 
     #[test]

@@ -49,6 +49,38 @@ pub fn send_gap(r: f64) -> Duration {
     Duration::from_secs_f64(2.0 + 4.0 * r)
 }
 
+/// When `run` connects again after WhatsApp's connection drops. The library's own
+/// waits, which grow with each try, come on top.
+#[derive(Debug, Default)]
+pub struct Reconnects {
+    /// Drops in a row of connections that did not last.
+    quick: u32,
+}
+
+impl Reconnects {
+    const LASTED: Duration = Duration::from_secs(10 * 60);
+    const TRIES: u32 = 3;
+    const REST: Duration = Duration::from_secs(15 * 60);
+
+    /// A connection dropped after this long.
+    pub fn dropped(&mut self, after: Duration) {
+        self.quick = if after >= Self::LASTED {
+            0
+        } else {
+            self.quick.saturating_add(1)
+        };
+    }
+
+    /// How long to wait before the next one.
+    pub fn rest(&self) -> Duration {
+        if self.quick < Self::TRIES {
+            Duration::ZERO
+        } else {
+            Self::REST
+        }
+    }
+}
+
 /// The rest between two downloads: linking can bring thousands. `r` in [0,1).
 pub fn fetch_gap(r: f64) -> Duration {
     Duration::from_secs_f64(1.0 + 2.0 * r)
@@ -253,6 +285,19 @@ pub fn decode_wamid(w: &str) -> R<Wamid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_quick_drops_in_a_row_slow_the_reconnects_until_one_lasts() {
+        let (quick, lasted) = (Duration::from_secs(599), Duration::from_secs(600));
+        let mut reconnects = Reconnects::default();
+        let mut rest = |after| {
+            reconnects.dropped(after);
+            reconnects.rest().as_secs() / 60
+        };
+        assert_eq!([quick, quick, lasted].map(&mut rest), [0, 0, 0]);
+        assert_eq!([quick, quick, quick, quick].map(&mut rest), [0, 0, 15, 15]);
+        assert_eq!([lasted, quick].map(&mut rest), [0, 0]);
+    }
 
     #[test]
     fn a_stop_marker_only_gives_a_signals_name() {

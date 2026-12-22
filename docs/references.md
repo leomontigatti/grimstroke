@@ -58,12 +58,15 @@ watched receipts on Linux, in December 2026. What it showed about the library:
   `MissingTcToken` ("may indicate a reachout timelock"), 475 is
   `NackReason::NewChatMessagesCapped`.
 - **Reconnects**: the library backs off in Fibonacci steps with jitter, up to
-  900 s. grimstroke turns auto-reconnect off after 3 disconnects, and on logout,
-  stream-replaced, client-outdated or a stop signal.
+  900 s. `run` goes on for as long as it takes, but after 3 connections in a row that
+  did not last 10 minutes it rests 15 minutes before each new one, until one does
+  last. The one-shot commands give up after 3 disconnects. All turn auto-reconnect
+  off on logout, stream-replaced, client-outdated or a stop signal.
 - **Stop signals**: a NACK 463 or 475 on our message, `TemporaryBan`,
   `ConnectFailure` 402/403/406, an active `ReachoutTimelockUpdate`, or a
   ban-type `LoggedOut`. Each writes `stop.json` and exits with code 4. If it cannot be
-  written, `stop.spare`, made before connecting, takes its name.
+  written, `stop.spare` takes its name: without it `link`, `send` and `run` do not
+  connect.
   `run` drops WhatsApp and stays with the product, to tell it, until it is ended.
 - **One client**: an exclusive `std::fs::File::try_lock` on `agent.lock`, which
   works on Windows too, where `flock` does not exist.

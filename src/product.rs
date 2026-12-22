@@ -68,8 +68,15 @@ impl Inbox {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&new)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
+        let written = file
+            .write_all(&serde_json::to_vec(self)?)
+            .and_then(|()| file.sync_all());
+        if let Err(e) = written {
+            // It can hold part of the token.
+            drop(file);
+            let _ = std::fs::remove_file(&new);
+            return Err(e);
+        }
         Ok(new)
     }
 
@@ -101,8 +108,8 @@ impl Inbox {
             .header(header::CONTENT_TYPE, mime);
         match request.send(file).map(|answer| answer.status().as_u16()) {
             Ok(200..=299) => Put::Stored,
-            Ok(401 | 408 | 429) => Put::Later,
-            Ok(400..=499) => Put::Refused,
+            // Too large, not a type it takes, not a file it can use. Any other can pass.
+            Ok(413 | 415 | 422) => Put::Refused,
             _ => Put::Later,
         }
     }
@@ -698,6 +705,7 @@ mod tests {
             ("204 No Content", "image/jpeg", Put::Stored),
             ("415 Unsupported Media Type", "a\nb", Put::Refused),
             ("401 Unauthorized", "image/jpeg", Put::Later),
+            ("404 Not Found", "image/jpeg", Put::Later),
             ("302 Found", "image/jpeg", Put::Later),
             ("503 Service Unavailable", "image/jpeg", Put::Later),
         ] {
