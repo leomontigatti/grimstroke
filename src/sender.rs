@@ -111,6 +111,7 @@ impl<N: Number> Sender<N> {
         id: &str,
         frame: &Value,
     ) -> rusqlite::Result<Result<SendStatus, SendError>> {
+        let link = self.status.borrow().link_id.clone();
         let Some(send) = Send::deserialize(frame).ok().filter(valid) else {
             return Ok(Err(SendError::Invalid));
         };
@@ -156,6 +157,10 @@ impl<N: Number> Sender<N> {
             let Some(connection) = self.number.ready().await else {
                 return Ok(Err(SendError::NotSent));
             };
+            // Another number can have been linked meanwhile.
+            if self.status.borrow().link_id != link {
+                return Ok(Err(SendError::NotSent));
+            }
             let Some(to) = self.address(&send.chat_id)? else {
                 return Ok(Err(SendError::UnknownChat));
             };
@@ -247,7 +252,8 @@ impl<N: Number> Sender<N> {
             let mut done = false;
             for wait in [0, 5, 30] {
                 sleep(Duration::from_secs(wait)).await;
-                let ready = self.number.ready().await.is_some();
+                let ready =
+                    self.number.ready().await.is_some() && self.status.borrow().link_id == link;
                 done = match self.address(&read.chat_id)? {
                     Some(chat) => ready && self.number.read(&chat, &read.message_ids).await,
                     None => true,

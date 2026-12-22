@@ -15,14 +15,14 @@ use whatsapp_rust::{HistorySyncKey, HookResult};
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS item (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    json TEXT NOT NULL,
-    source BLOB
+    json TEXT NOT NULL
 );
 -- One row for each message that names a file: when one can no longer fetch it,
 -- another may.
 CREATE TABLE IF NOT EXISTS media (
     copy INTEGER PRIMARY KEY AUTOINCREMENT,
     media_id TEXT NOT NULL,
+    item INTEGER NOT NULL, -- its message: acknowledged once gone from there
     source BLOB NOT NULL,
     mime TEXT NOT NULL,
     history INTEGER NOT NULL,
@@ -58,6 +58,20 @@ const BATCH_ITEMS: i64 = 100;
 /// Leaves room in the 1 MiB frame for what is around the items.
 const BATCH_BYTES: usize = 1_000_000;
 
+/// The files none of whose messages has it fetched.
+const TO_FETCH: &str = "SELECT media_id FROM media GROUP BY media_id HAVING count(file) = 0";
+
+/// The end of a link, on disk so that it goes on after a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The product asked for it, and the phone still has this device.
+    Unlink,
+    /// The phone no longer has it; the product has yet to take everything.
+    Unlinked,
+    /// The same, but the phone ended it.
+    LoggedOut,
+}
+
 pub struct Journal {
     db: Connection,
     /// Told when there is something new to hand over.
@@ -71,6 +85,8 @@ pub struct WaitingFile {
     pub copy: i64,
     pub media_id: String,
     pub history: bool,
+    /// Whether the product has its message: only then does it take the file.
+    pub acked: bool,
     pub mime: String,
     /// Its bytes on this disk: 0 when it is still to be fetched.
     pub kept: i64,
@@ -115,7 +131,7 @@ impl Journal {
     pub fn set_receive(&self, on: bool) -> Result<()> {
         self.db.execute_batch(
             "DELETE FROM history; DELETE FROM sent;
-             DELETE FROM setting WHERE name = 'history_since';",
+             DELETE FROM setting WHERE name IN ('history_since', 'ending');",
         )?;
         self.db.execute(
             "INSERT OR REPLACE INTO setting VALUES ('receive', ?1)",
@@ -216,6 +232,7 @@ impl Journal {
         write(&tx, entries)?;
         tx.commit()?;
         self.added.notify_one();
+        self.files_added.notify_one();
         Ok(())
     }
 
@@ -243,16 +260,7 @@ impl Journal {
     /// The product has everything up to `seq`. What it takes to fetch a file stays
     /// until the product has the file as well.
     pub fn taken(&mut self, seq: i64) -> Result<()> {
-        let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO media (media_id, source, mime, history)
-             SELECT json_extract(json, '$.media.media_id'), source,
-                    json_extract(json, '$.media.mime'), json_extract(json, '$.history')
-             FROM item WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq",
-            [seq],
-        )?;
-        tx.execute("DELETE FROM item WHERE seq <= ?1", [seq])?;
-        tx.commit()?;
+        self.db.execute("DELETE FROM item WHERE seq <= ?1", [seq])?;
         self.files_added.notify_one();
         Ok(())
     }
@@ -260,8 +268,9 @@ impl Journal {
     pub fn waiting_files(&self) -> Result<Vec<WaitingFile>> {
         self.db
             .prepare_cached(
-                "SELECT copy, media_id, history, mime, coalesce(length(file), 0) FROM media
-                 ORDER BY copy",
+                "SELECT copy, media_id, history, mime, coalesce(length(file), 0),
+                        NOT EXISTS (SELECT 1 FROM item WHERE seq = media.item)
+                 FROM media ORDER BY copy",
             )?
             .query_map([], |r| {
                 Ok(WaitingFile {
@@ -270,6 +279,7 @@ impl Journal {
                     history: r.get(2)?,
                     mime: r.get(3)?,
                     kept: r.get(4)?,
+                    acked: r.get(5)?,
                 })
             })?
             .collect()
@@ -308,10 +318,7 @@ impl Journal {
             "DELETE FROM media WHERE copy = ?1 OR (?2 AND media_id = ?3)",
             params![file.copy, all, id],
         )?;
-        // One not acknowledged yet counts as well.
-        let query = "SELECT EXISTS (SELECT 1 FROM media WHERE media_id = ?1)
-             OR EXISTS (SELECT 1 FROM item WHERE source IS NOT NULL
-                        AND json_extract(json, '$.media.media_id') = ?1)";
+        let query = "SELECT EXISTS (SELECT 1 FROM media WHERE media_id = ?1)";
         let left: bool = tx.query_row(query, [id], |r| r.get(0))?;
         if !left {
             let media_id = id.clone();
@@ -319,6 +326,61 @@ impl Journal {
         }
         tx.commit()?;
         self.added.notify_one();
+        Ok(())
+    }
+
+    /// How many files are still to be fetched from WhatsApp.
+    pub fn files_to_fetch(&self) -> Result<i64> {
+        let query = format!("SELECT COUNT(*) FROM ({TO_FETCH})");
+        self.db.query_row(&query, [], |r| r.get(0))
+    }
+
+    /// The link is over: what was not fetched never comes.
+    pub fn give_up_files(&mut self) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let ids: Vec<String> = tx
+            .prepare(TO_FETCH)?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_>>()?;
+        for media_id in ids {
+            tx.execute("DELETE FROM media WHERE media_id = ?1", [&media_id])?;
+            let reason = Unavailable::Failed;
+            insert(&tx, &Item::MediaUnavailable { media_id, reason }, None)?;
+        }
+        tx.commit()?;
+        self.added.notify_one();
+        Ok(())
+    }
+
+    /// How far ending this link has come, when it was asked to end or did.
+    pub fn ending(&self) -> Result<Option<Ending>> {
+        let value: Option<String> = self
+            .db
+            .query_row("SELECT value FROM setting WHERE name = 'ending'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(value.map(|value| match value.as_str() {
+            "unlink" => Ending::Unlink,
+            "logged_out" => Ending::LoggedOut,
+            _ => Ending::Unlinked,
+        }))
+    }
+
+    pub fn set_ending(&self, ending: Option<Ending>) -> Result<()> {
+        let value = match ending {
+            None => {
+                let delete = "DELETE FROM setting WHERE name = 'ending'";
+                return self.db.execute(delete, []).map(|_| ());
+            }
+            Some(Ending::Unlink) => "unlink",
+            Some(Ending::Unlinked) => "unlinked",
+            Some(Ending::LoggedOut) => "logged_out",
+        };
+        self.db.execute(
+            "INSERT OR REPLACE INTO setting VALUES ('ending', ?1)",
+            [value],
+        )?;
         Ok(())
     }
 
@@ -421,8 +483,16 @@ fn insert(tx: &Transaction, item: &Item, source: Option<&[u8]>) -> Result<()> {
         );
         return Ok(());
     }
-    tx.prepare_cached("INSERT INTO item (json, source) VALUES (?1, ?2)")?
-        .execute(params![json, source])?;
+    tx.prepare_cached("INSERT INTO item (json) VALUES (?1)")?
+        .execute([&json])?;
+    if let (Some(source), Some(media)) = (source, item.media()) {
+        let history = matches!(item, Item::Message { history: true, .. });
+        tx.prepare_cached(
+            "INSERT INTO media (media_id, item, source, mime, history)
+             VALUES (?1, last_insert_rowid(), ?2, ?3, ?4)",
+        )?
+        .execute(params![media.media_id, source, media.mime, history])?;
+    }
     Ok(())
 }
 

@@ -115,6 +115,16 @@ in place of a file. The download itself is only proven on a real number, the own
 run: a photo, a document and a voice note sent to the number each reach the product,
 and `status` ends with `"to_hand_over":0`.
 
+### Linking from the product
+
+Paths: `src/link.rs`, `src/main.rs` (`Device`), `src/journal.rs` (`ending`).
+
+The tests play the device: a link, one nobody scans, an end asked by the product, by
+the phone and across a restart. On a real number, the owner's run: the product shows
+the QR and `status` goes `linking`, `connecting`, `connected`; an `unlink` takes the
+device off the phone, and leaves no `session.sqlite`, on Windows too. The QR's text is
+in no log.
+
 ### Link, send and stop
 
 Paths: `src/main.rs` (`cmd_link`, `cmd_send`, `handle_event`), `src/logic.rs`

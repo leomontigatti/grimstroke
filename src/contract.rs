@@ -17,10 +17,27 @@ pub struct Status {
     pub link_id: Option<String>,
     pub receive: Option<bool>,
     pub phone: Option<String>,
-    /// Always null until the product can start a link.
-    pub qr: Option<()>,
+    pub qr: Option<Qr>,
     pub history_progress: Option<u32>,
     pub agent_version: &'static str,
+    /// Whether WhatsApp is connected, whatever the product is told: a link that is
+    /// ending still needs it.
+    #[serde(skip)]
+    pub online: bool,
+}
+
+/// What the phone scans to link.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct Qr {
+    pub code: String,
+    pub expires_at: i64,
+}
+
+/// Whoever has the code can link: it never reaches a log.
+impl std::fmt::Debug for Qr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Qr")
+    }
 }
 
 impl Default for Status {
@@ -34,6 +51,7 @@ impl Default for Status {
             qr: None,
             history_progress: None,
             agent_version: env!("CARGO_PKG_VERSION"),
+            online: false,
         }
     }
 }
@@ -42,6 +60,7 @@ impl Default for Status {
 #[serde(rename_all = "snake_case")]
 pub enum WhatsApp {
     Unlinked,
+    Linking,
     Connecting,
     Connected,
     Unlinking,
@@ -223,6 +242,19 @@ pub enum Unavailable {
 }
 
 impl Item {
+    /// The file a message carries.
+    pub fn media(&self) -> Option<&Media> {
+        let Item::Message { content, .. } = self else {
+            return None;
+        };
+        match content {
+            Content::Image { media, .. }
+            | Content::Document { media, .. }
+            | Content::Voice { media, .. } => Some(media),
+            Content::Text { .. } | Content::Unsupported { .. } => None,
+        }
+    }
+
     pub fn set_chat_id(&mut self, id: &str) {
         match self {
             Item::Message { message, .. }

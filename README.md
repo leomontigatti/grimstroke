@@ -80,9 +80,8 @@ grimstroke send produced an echo whose `wamid` carries our id
 Receive
 mode writes the number's one-to-one chats to `journal.sqlite` whenever a command
 is connected, and `run` hands them and their files to the product it is paired with
-and sends what the product asks. The rest of
-the [contract](docs/contract.md) comes next (linking from the product), with the
-daemon shape in
+and does what it asks: link, send, mark as read, unlink. That is all of the
+[contract](docs/contract.md); the daemon shape comes next, in
 [references](docs/references.md#the-shape-to-grow-into).
 
 ```sh

@@ -56,6 +56,8 @@ enum Moved {
     Done,
     Broken,
     Later,
+    /// Fetched, and on disk until the product has its message.
+    Kept,
 }
 
 pub async fn run(
@@ -67,7 +69,15 @@ pub async fn run(
     let mut next_fetch = Instant::now();
     let added = journal.lock().unwrap().files_added.clone();
     loop {
-        let connected = status.borrow_and_update().whatsapp == WhatsApp::Connected;
+        let fetch = {
+            let status = status.borrow_and_update();
+            let ending = status.whatsapp == WhatsApp::Unlinking;
+            match (status.online, ending) {
+                (false, _) => Fetch::None,
+                (true, false) => Fetch::Acked,
+                (true, true) => Fetch::All,
+            }
+        };
         let now = Instant::now();
         let files = journal.lock().unwrap().waiting_files();
         let files = match files {
@@ -81,7 +91,7 @@ pub async fn run(
         // Another message's copy can have settled one that was waiting.
         let copies: HashSet<i64> = files.iter().map(|f| f.copy).collect();
         retries.retain(|copy, _| copies.contains(copy));
-        let file = next(files, &retries, connected, now);
+        let file = next(files, &retries, fetch, now);
         // Nothing overtakes it during the rest: an upload can take long.
         let Some(file) = file.filter(|f| f.kept > 0 || now >= next_fetch) else {
             let times = retries.values().map(|r| r.at).chain([next_fetch]);
@@ -101,7 +111,7 @@ pub async fn run(
         let last = retries.remove(&file.copy);
         let broken =
             last.as_ref().map_or(0, |r| r.broken) + u32::from(matches!(moved, Moved::Broken));
-        if matches!(moved, Moved::Done) {
+        if matches!(moved, Moved::Done | Moved::Kept) {
             continue;
         }
         if broken == MAX_BROKEN {
@@ -122,24 +132,44 @@ pub async fn run(
     }
 }
 
+/// Which files may be fetched now.
+#[derive(Clone, Copy, PartialEq)]
+enum Fetch {
+    None,
+    /// Those the product can take at once.
+    Acked,
+    /// Every one: the link is ending.
+    All,
+}
+
 /// New files before history. In each, those not tried yet, then the one whose turn
 /// came first, so one that keeps failing slowly does not hold up the rest.
 fn next(
     files: Vec<WaitingFile>,
     retries: &HashMap<i64, Retry>,
-    connected: bool,
+    fetch: Fetch,
     now: Instant,
 ) -> Option<WaitingFile> {
-    let can_fetch = connected && files.iter().map(|f| f.kept).sum::<i64>() < MAX_KEPT;
-    let kept: HashSet<String> = files
-        .iter()
-        .filter(|f| f.kept > 0)
-        .map(|f| f.media_id.clone())
-        .collect();
+    let room = files.iter().map(|f| f.kept).sum::<i64>() < MAX_KEPT;
+    let ids = |of: fn(&&WaitingFile) -> bool| -> HashSet<String> {
+        files
+            .iter()
+            .filter(of)
+            .map(|f| f.media_id.clone())
+            .collect()
+    };
+    let (kept, acked) = (ids(|f| f.kept > 0), ids(|f| f.acked));
+    let can_go = |f: &WaitingFile| {
+        if f.kept > 0 {
+            return acked.contains(&f.media_id);
+        }
+        let may = fetch == Fetch::All || (fetch == Fetch::Acked && f.acked);
+        may && room && !kept.contains(&f.media_id)
+    };
     let turn = |f: &WaitingFile| retries.get(&f.copy).map(|r| r.at);
     files
         .into_iter()
-        .filter(|f| f.kept > 0 || (can_fetch && !kept.contains(&f.media_id)))
+        .filter(can_go)
         .filter(|f| turn(f).is_none_or(|at| at <= now))
         .min_by_key(|f| (f.history, turn(f)))
 }
@@ -175,6 +205,10 @@ async fn move_one(
         }
     };
     let (id, size, bytes) = (&file.media_id, bytes.len(), Arc::new(bytes));
+    if !was_kept && !file.acked {
+        keep(journal, file.copy, bytes).await?;
+        return Ok(Moved::Kept);
+    }
     match sides.put(id, &file.mime, bytes.clone()).await {
         Put::Stored => {
             journal.lock().unwrap().file_stored(id)?;
@@ -186,16 +220,21 @@ async fn move_one(
             return Ok(Moved::Done);
         }
         // WhatsApp may not have it by the time the product takes it.
-        Put::Later if !was_kept => {
-            let (journal, copy) = (journal.clone(), file.copy);
-            let keeping = tokio::task::spawn_blocking(move || {
-                journal.lock().unwrap().keep_file(copy, &bytes)
-            });
-            keeping.await.expect("keeping a file does not panic")?;
-        }
+        Put::Later if !was_kept => keep(journal, file.copy, bytes).await?,
         Put::Later => {}
     }
     Ok(Moved::Later)
+}
+
+async fn keep(
+    journal: &Arc<Mutex<Journal>>,
+    copy: i64,
+    bytes: Arc<Vec<u8>>,
+) -> rusqlite::Result<()> {
+    let journal = journal.clone();
+    let keeping =
+        tokio::task::spawn_blocking(move || journal.lock().unwrap().keep_file(copy, &bytes));
+    keeping.await.expect("keeping a file does not panic")
 }
 
 fn unavailable(
@@ -260,7 +299,7 @@ mod tests {
             let journal = Journal::open(Path::new(":memory:")).unwrap();
             let journal = Arc::new(Mutex::new(journal));
             let (status, statuses) = watch::channel(Status::default());
-            status.send_modify(|s| s.whatsapp = WhatsApp::Connected);
+            status.send_modify(|s| s.online = true);
             tokio::spawn(run(fake.clone(), journal.clone(), statuses));
             Self {
                 fake,
@@ -383,12 +422,10 @@ mod tests {
         let test = Test::new(vec![], vec![Put::Later]);
         test.photos(&[("a", false)]);
         assert_eq!(test.after(1).await.len(), 2);
-        test.status
-            .send_modify(|s| s.whatsapp = WhatsApp::Connecting);
+        test.status.send_modify(|s| s.online = false);
         test.photos(&[("b", false)]);
         assert_eq!(test.after(60).await, ["put a image/jpeg 4"]);
-        test.status
-            .send_modify(|s| s.whatsapp = WhatsApp::Connected);
+        test.status.send_modify(|s| s.online = true);
         assert_eq!(test.after(60).await[0], "fetch b");
     }
 
@@ -423,6 +460,20 @@ mod tests {
         test.take();
         assert_eq!(test.after(60).await, ["fetch a", "put a image/jpeg 4"]);
         assert_eq!((test.waiting(), test.told()), (0, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_ends_fetches_what_the_product_has_no_message_of_yet() {
+        let test = Test::new(vec![], vec![]);
+        test.record(&[("a", false)]);
+        assert_eq!(test.after(60).await, [""; 0]);
+        test.status
+            .send_modify(|s| s.whatsapp = WhatsApp::Unlinking);
+        assert_eq!(test.after(60).await, ["fetch a"]);
+        assert_eq!(test.journal.lock().unwrap().files_to_fetch().unwrap(), 0);
+        test.take();
+        assert_eq!(test.after(60).await, ["put a image/jpeg 4"]);
+        assert_eq!(test.waiting(), 0);
     }
 
     #[tokio::test(start_paused = true)]

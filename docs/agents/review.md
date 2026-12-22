@@ -75,8 +75,8 @@ differently from Unix.
 session (the lock), with whatsapp-rust's event handler running beside the
 command's own task on a two-thread Tokio runtime. The phone and the business's
 other linked devices act on the same number at any time, and Meta's servers
-send receipts, acks and notifications whenever they like. Once the daemon
-lands, the product's queue feeds it continuously.
+send receipts, acks and notifications whenever they like. In `run`, four tasks work
+at once: the product's connection, the sends, the files and the life of the link.
 
 ## Breadth
 
