@@ -1508,7 +1508,9 @@ impl sender::Number for Number {
                     // As `send`: the offline backlog first, but not for ever.
                     let since = agent.and_then(|a| a.st.lock().unwrap().draining);
                     let drained = since.is_none_or(|s| s.elapsed() > Duration::from_secs(20));
-                    if drained && connection.is_some() {
+                    // The library can end a connection and say nothing of it.
+                    let up = self.0.client().is_some_and(|c| c.is_logged_in());
+                    if drained && up && connection.is_some() {
                         return connection;
                     }
                 }
@@ -2173,6 +2175,24 @@ mod tests {
         assert!(gaps[..2].iter().all(|gap| *gap < 60), "{gaps:?}");
         assert!(gaps[2..].iter().all(|gap| *gap >= 15 * 60), "{gaps:?}");
         assert!(told.try_recv().is_err());
+    }
+
+    /// The library is between connections, and has not said so.
+    #[tokio::test(start_paused = true)]
+    async fn no_send_goes_out_while_the_library_is_not_logged_in() {
+        let _one = STATE.lock().await;
+        let (device, _told) = device();
+        let (agent, bot) = device.build(true).await;
+        *device.now.lock().unwrap() = Some((agent.clone(), bot.spawn()));
+        agent
+            .status
+            .send_modify(|s| s.whatsapp = WhatsApp::Connected);
+        let device = Arc::new(device);
+        let number = Number(device.clone());
+        let soon = Duration::from_secs(60);
+        let ready = sender::Number::ready(&number);
+        assert!(tokio::time::timeout(soon, ready).await.is_err());
+        link::Device::forget(&*device).await;
     }
 
     /// Windows deletes no file that is still open, so an end would never finish.
