@@ -46,6 +46,25 @@ pub fn typing_duration(text: &str, r: f64) -> Duration {
 
 // ---------- stop-on-error codes ----------
 
+pub const STOP_REASONS: [&str; 5] = [
+    "temporary_ban",
+    "connect_failure",
+    "reachout_timelock",
+    "logged_out",
+    "nack",
+];
+
+/// The signal a stop marker records. A person can edit the file, and this is logged:
+/// anything the agent does not write itself reads as unknown.
+pub fn stop_reason(marker: &str) -> String {
+    let reason = serde_json::from_str::<serde_json::Value>(marker)
+        .ok()
+        .and_then(|m| Some(m["reason"].as_str()?.to_string()));
+    reason
+        .filter(|r| STOP_REASONS.contains(&r.as_str()))
+        .unwrap_or_else(|| "unknown".into())
+}
+
 /// Nack codes after which the agent stops using the number.
 /// 463: missing tctoken / possible reachout timelock. 475: NewChatMessagesCapped.
 pub fn is_stop_code(code: &str) -> bool {
@@ -218,6 +237,17 @@ pub fn decode_wamid(w: &str) -> R<Wamid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_marker_only_gives_a_signals_name() {
+        assert_eq!(
+            stop_reason(r#"{"reason": "temporary_ban"}"#),
+            "temporary_ban"
+        );
+        for other in ["", "{}", r#"{"reason": "made_up_name"}"#] {
+            assert_eq!(stop_reason(other), "unknown", "{other}");
+        }
+    }
 
     #[test]
     fn phone() {

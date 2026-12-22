@@ -1,8 +1,8 @@
 # The contract between a product and grimstroke
 
 Version 1. Why it exists:
-[ADR-0003](adr/0003-receive-mode-one-reader-at-a-time.md). Not built yet: this
-is what both sides build to.
+[ADR-0003](adr/0003-receive-mode-one-reader-at-a-time.md). Built so far: pairing,
+the connection, `status` and the handover. The rest is what both sides build to.
 
 grimstroke opens every connection; the product only answers. There are three
 endpoints, all HTTPS (plain HTTP only to a loopback address, for tests):
@@ -99,7 +99,7 @@ always the whole state, so the latest one replaces the others.
   null. `link_id` is an opaque string, new for every link. Another `phone` than
   last time is another number: replies queued for the first never go to it.
 - **`history_progress`** goes from 0 to 100 while history arrives after linking,
-  as the phone reports it; null when there is none.
+  as the phone reports it; null when there is none, or it is over.
 
 With no connection at all, the computer is off or offline: the product says
 messages are late and replies are waiting.

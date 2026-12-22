@@ -14,6 +14,13 @@ publish = false
 # (bundled SQLite, Tokio transport and runtime, ureq, ring) plus `passkey`. No `voip`.
 whatsapp-rust = { version = "=0.9.0", features = ["passkey"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "fs"] }
+# The product connection: the crates whatsapp-rust already brings, on the same `ring`.
+tokio-websockets = { version = "0.13", features = ["client", "ring", "rand", "sha1_smol", "rustls-webpki-roots"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+sha2 = "0.11"
+hex = "0.4"
 log = "0.4"
 # 0.43 is the release on the libsqlite3-sys that whatsapp-rust bundles.
 rusqlite = { version = "=0.43.0", default-features = false, features = ["cache"] }
@@ -29,6 +36,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 [dev-dependencies]
 flate2 = "1"
+tokio = { version = "1", features = ["net", "io-util", "test-util"] }
+tokio-websockets = { version = "0.13", features = ["server"] }
 
 [profile.release]
 strip = true

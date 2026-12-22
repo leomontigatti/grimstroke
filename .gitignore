@@ -11,3 +11,6 @@ link-qr.png
 .claude/worktrees/
 # Customers' messages waiting for the product.
 journal.sqlite*
+# The product's address and token.
+product.json
+product.new

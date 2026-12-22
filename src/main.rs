@@ -2,13 +2,15 @@
 //! never online, never replies on its own and stops on enforcement signals. It
 //! ignores everything inbound, unless linked with receive on: then it journals the
 //! one-to-one chats for the product (docs/adr/0003-receive-mode-one-reader-at-a-time.md).
-//! Still the prototype's one-shot CLI; the daemon shape is in docs/references.md.
+//! One-shot commands, and `run`, which stays connected to WhatsApp and the product.
 
 mod contract;
 mod journal;
 mod logic;
+mod product;
 mod receive;
 
+use contract::{Status, WhatsApp};
 use journal::Journal;
 use logic::*;
 use serde_json::{Value, json};
@@ -19,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use whatsapp_rust::PresencePolicy;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::passkey::{AssertionRequest, CallbackAuthenticator, PasskeyError};
@@ -49,6 +51,9 @@ fn db_path() -> PathBuf {
 }
 fn journal_path() -> PathBuf {
     dir().join("journal.sqlite")
+}
+fn inbox_path() -> PathBuf {
+    dir().join("product.json")
 }
 
 // ---------- logging: JSON lines, ids/codes/timings only ----------
@@ -119,10 +124,10 @@ fn ms(d: Duration) -> String {
 fn stop_path() -> PathBuf {
     dir().join("stop.json")
 }
+/// The signal that stopped the agent, until a person deletes the file.
 fn read_stop() -> Option<String> {
-    std::fs::read_to_string(stop_path())
-        .ok()
-        .map(|s| s.trim().to_string())
+    let marker = std::fs::read_to_string(stop_path()).ok()?;
+    Some(stop_reason(&marker))
 }
 
 // ---------- shared agent state + event handler ----------
@@ -147,6 +152,9 @@ struct Agent {
     paired: Notify,
     pair_failed: Notify,
     acked: Notify,
+    /// WhatsApp will not be connected to again by this process.
+    over: Notify,
+    status: watch::Sender<Status>,
     stopped: AtomicBool,
     disconnects: AtomicU32,
     passkey: AtomicBool,
@@ -169,6 +177,8 @@ impl Agent {
             paired: Notify::new(),
             pair_failed: Notify::new(),
             acked: Notify::new(),
+            over: Notify::new(),
+            status: watch::Sender::default(),
             stopped: AtomicBool::new(false),
             disconnects: AtomicU32::new(0),
             passkey: AtomicBool::new(false),
@@ -196,6 +206,7 @@ impl Agent {
         if let Some(c) = self.client.get() {
             c.set_auto_reconnect(false);
         }
+        self.set_whatsapp(WhatsApp::Stopped, Some(reason));
         EXIT.store(EXIT_STOP, Ordering::SeqCst);
         // wake every waiter so the command unwinds and shuts down
         for n in [
@@ -205,9 +216,21 @@ impl Agent {
             &self.paired,
             &self.pair_failed,
             &self.acked,
+            &self.over,
         ] {
             n.notify_one();
         }
+    }
+    /// Nothing replaces a stop: only a person ends it.
+    fn set_whatsapp(&self, whatsapp: WhatsApp, reason: Option<&str>) {
+        self.status.send_if_modified(|s| {
+            let free = s.whatsapp != WhatsApp::Stopped;
+            if free {
+                s.whatsapp = whatsapp;
+                s.reason = reason.map(Into::into);
+            }
+            free
+        });
     }
     /// Journals what the library's hooks do not cover: it does not hold back
     /// WhatsApp's ack for these, so a failed write loses them.
@@ -222,12 +245,16 @@ impl Agent {
         if let Some(c) = self.client.get() {
             c.set_auto_reconnect(false);
         }
+        self.over.notify_one();
     }
 }
 
 /// Writes to the journal before the library acks to WhatsApp; an error leaves the
 /// message with WhatsApp, which sends it again.
-struct Receiver(Arc<Mutex<Journal>>);
+struct Receiver {
+    journal: Arc<Mutex<Journal>>,
+    status: watch::Sender<Status>,
+}
 
 #[async_trait::async_trait]
 impl InboundDurabilityHook for Receiver {
@@ -236,7 +263,7 @@ impl InboundDurabilityHook for Receiver {
             .iter()
             .filter_map(|m| receive::delivered(&m.info, &m.message))
             .collect();
-        Ok(self.0.lock().unwrap().record(entries)?)
+        Ok(self.journal.lock().unwrap().record(entries)?)
     }
 }
 
@@ -248,17 +275,17 @@ impl HistorySyncDurabilityHook for Receiver {
         _: &HistorySyncMetadata<'_>,
         notification: &[u8],
     ) -> HookResult<()> {
-        let journal = self.0.lock().unwrap();
+        let journal = self.journal.lock().unwrap();
         Ok(journal.expect_history(key, notification)?)
     }
 
     async fn on_compressed_chunk(
         &self,
         key: &HistorySyncKey,
-        _: &HistorySyncMetadata<'_>,
+        metadata: &HistorySyncMetadata<'_>,
         compressed: &[u8],
     ) -> HookResult<()> {
-        let (journal, key, compressed) = (self.0.clone(), key.clone(), compressed.to_vec());
+        let (journal, key, compressed) = (self.journal.clone(), key.clone(), compressed.to_vec());
         let skipped = tokio::task::spawn_blocking(move || {
             journal::import_history(&journal, &key, &compressed)
         })
@@ -266,6 +293,8 @@ impl HistorySyncDurabilityHook for Receiver {
         if skipped > 0 {
             warn("history chats could not be read", json!({"count": skipped}));
         }
+        let progress = metadata.progress.filter(|p| *p < 100);
+        self.status.send_modify(|s| s.history_progress = progress);
         Ok(())
     }
 }
@@ -279,6 +308,9 @@ async fn finish_history(client: &Arc<Client>, agent: &Agent) {
         Ok(unfinished) => unfinished,
         Err(e) => return error("journal read failed", json!({"err": sqlite_code(&e)})),
     };
+    if unfinished.is_empty() {
+        return;
+    }
     for (key, notification) in unfinished {
         if let Err(e) = client
             .replay_history_sync_notification(&key, &notification)
@@ -290,6 +322,9 @@ async fn finish_history(client: &Arc<Client>, agent: &Agent) {
             );
         }
     }
+    // A chunk fetched again brought its old progress, and maybe none follows to clear
+    // it. One that does arrive sets it again.
+    agent.status.send_modify(|s| s.history_progress = None);
 }
 
 struct Handler(Arc<Agent>);
@@ -300,6 +335,7 @@ impl EventHandler for Handler {
         match &*event {
             Event::Connected(_) => {
                 info("connected", json!({"t": a.t()}));
+                a.set_whatsapp(WhatsApp::Connected, None);
                 a.connected.notify_one();
             }
             Event::Disconnected(d) => {
@@ -308,6 +344,14 @@ impl EventHandler for Handler {
                     "disconnected",
                     json!({"reason": format!("{:?}", d.reason), "n": n, "t": a.t()}),
                 );
+                // A stop or a logout is final; only a live link goes back to connecting.
+                a.status.send_if_modified(|s| {
+                    let live = s.whatsapp == WhatsApp::Connected;
+                    if live {
+                        s.whatsapp = WhatsApp::Connecting;
+                    }
+                    live
+                });
                 // Capped reconnects: library backoff is Fibonacci+jitter; we allow 3.
                 if n > MAX_RECONNECTS {
                     warn(
@@ -418,6 +462,10 @@ impl EventHandler for Handler {
                         json!({"reason": format!("{:?}", c.reason)}),
                     );
                 }
+                // The library gives up here, and no `Disconnected` follows.
+                if !c.reason.should_reconnect() {
+                    a.no_reconnect();
+                }
             }
             Event::ReachoutTimelockUpdate(u) => {
                 warn(
@@ -436,6 +484,7 @@ impl EventHandler for Handler {
                     "logged out",
                     json!({"on_connect": l.on_connect, "reason": format!("{:?}", l.reason)}),
                 );
+                a.set_whatsapp(WhatsApp::Unlinking, Some("logged_out"));
                 a.no_reconnect();
                 if matches!(
                     l.reason,
@@ -586,21 +635,32 @@ fn journal_exists() -> bool {
     !matches!(journal_path().try_exists(), Ok(false))
 }
 
+fn open_journal() -> rusqlite::Result<Option<Journal>> {
+    journal_exists()
+        .then(|| Journal::open(&journal_path()))
+        .transpose()
+}
+
 /// The journal, when this number was linked with receive on. A journal that cannot
 /// be read is an error, since going on could lose what WhatsApp holds for it.
 fn receiving() -> rusqlite::Result<Option<Journal>> {
-    if !journal_exists() {
-        return Ok(None);
+    match open_journal()? {
+        Some(journal) if journal.receive()? => Ok(Some(journal)),
+        _ => Ok(None),
     }
-    let journal = Journal::open(&journal_path())?;
-    Ok(journal.receive()?.then_some(journal))
 }
 
-fn receiving_or_exit() -> Option<Journal> {
-    receiving().unwrap_or_else(|e| fatal("open journal", json!({"err": sqlite_code(&e)})))
+fn journal_or_exit(journal: rusqlite::Result<Option<Journal>>) -> Option<Arc<Mutex<Journal>>> {
+    journal
+        .unwrap_or_else(|e| fatal("open journal", json!({"err": sqlite_code(&e)})))
+        .map(|journal| Arc::new(Mutex::new(journal)))
 }
 
-async fn build(agent: &Arc<Agent>, pair_code: Option<String>, receiving: Option<Journal>) -> Bot {
+async fn build(
+    agent: &Arc<Agent>,
+    pair_code: Option<String>,
+    receiving: Option<Arc<Mutex<Journal>>>,
+) -> Bot {
     let store = SqliteStore::open(db_path().to_str().expect("utf8 path"))
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
@@ -622,9 +682,9 @@ async fn build(agent: &Arc<Agent>, pair_code: Option<String>, receiving: Option<
         .with_presence_policy(PresencePolicy::Manual)
         .with_event_handler(Handler(agent.clone()));
     if let Some(journal) = receiving {
-        let journal = Arc::new(Mutex::new(journal));
         let _ = agent.journal.set(journal.clone());
-        let receiver = Arc::new(Receiver(journal));
+        let status = agent.status.clone();
+        let receiver = Arc::new(Receiver { journal, status });
         b = b
             .with_inbound_durability_hook_arc(receiver.clone())
             .with_history_sync_durability_hook_arc(receiver);
@@ -708,7 +768,7 @@ async fn cmd_link(args: &[String]) {
             .unwrap_or_else(|e| fatal("write journal", json!({"err": sqlite_code(&e)})));
     }
     let agent = Agent::new();
-    let bot = build(&agent, code, receiving_or_exit()).await;
+    let bot = build(&agent, code, journal_or_exit(receiving())).await;
     let client = bot.client();
     let _ = agent.client.set(client.clone());
     install_passkey_surface(&client, &agent).await;
@@ -783,7 +843,7 @@ async fn cmd_send(args: &[String]) {
     }
 
     let agent = Agent::new();
-    let bot = build(&agent, None, receiving_or_exit()).await;
+    let bot = build(&agent, None, journal_or_exit(receiving())).await;
     let client = bot.client();
     let Some(own) = client.pn() else {
         fatal("not linked; run link first", json!({}))
@@ -875,6 +935,146 @@ async fn cmd_send(args: &[String]) {
     shutdown(handle, &agent).await;
 }
 
+async fn cmd_pair(args: &[String]) {
+    let (address, code, replace) = match args {
+        [address, code] => (address, code, false),
+        [f, address, code] if f == "--replace" => (address, code, true),
+        _ => usage_exit(),
+    };
+    let load = product::Inbox::load(&inbox_path());
+    let paired =
+        load.unwrap_or_else(|e| fatal("read pairing", json!({"err": format!("{:?}", e.kind())})));
+    let (address, code) = (address.clone(), code.clone());
+    let answer = tokio::task::spawn_blocking(move || product::pair(&address, &code));
+    let inbox = answer
+        .await
+        .expect("pairing does not panic")
+        .unwrap_or_else(|e| fatal("not paired", json!({"why": format!("{e:?}")})));
+    // On disk before anything is deleted: a full disk then costs nothing.
+    let unwritten = |e: std::io::Error| -> ! {
+        fatal("write pairing", json!({"err": format!("{:?}", e.kind())}))
+    };
+    let staged = inbox.stage(&inbox_path()).unwrap_or_else(|e| unwritten(e));
+    // What was read for one inbox never reaches another.
+    if paired.is_some_and(|old| old.url != inbox.url) {
+        if db_path().exists() {
+            let _ = std::fs::remove_file(staged);
+            fatal(
+                "this is another inbox: run logout first, then pair with a new code",
+                json!({}),
+            );
+        }
+        if journal_exists() {
+            let waiting = Journal::open(&journal_path()).and_then(|j| j.waiting());
+            if !replace && !matches!(waiting, Ok(0)) {
+                let _ = std::fs::remove_file(staged);
+                fatal(
+                    "this is another inbox, and the last one has not taken everything; to delete that, pair --replace with a new code",
+                    json!({"to_hand_over": waiting.ok()}),
+                );
+            }
+            remove_journal().unwrap_or_else(|e| {
+                let _ = std::fs::remove_file(&staged);
+                fatal("delete journal", json!({"err": format!("{:?}", e.kind())}))
+            });
+        }
+    }
+    std::fs::rename(staged, inbox_path()).unwrap_or_else(|e| unwritten(e));
+    info("paired", json!({}));
+}
+
+/// Connects the number and the product, until Ctrl-C or an end neither comes back
+/// from. The product keeps its connection when only WhatsApp's is over.
+async fn cmd_run(args: &[String]) {
+    if !args.is_empty() {
+        usage_exit();
+    }
+    let inbox = match product::Inbox::load(&inbox_path()) {
+        Ok(Some(inbox)) => inbox,
+        Ok(None) => fatal("not paired; run pair first", json!({})),
+        Err(e) => fatal("read pairing", json!({"err": format!("{:?}", e.kind())})),
+    };
+    let agent = Agent::new();
+    let stop = read_stop();
+    let mut whatsapp = None;
+    // What an earlier link left is this inbox's too, linked now or not.
+    let journal = journal_or_exit(open_journal());
+    if db_path().exists() {
+        let receive = journal.as_ref().is_some_and(|journal| {
+            let on = journal.lock().unwrap().receive();
+            on.unwrap_or_else(|e| fatal("read journal", json!({"err": sqlite_code(&e)})))
+        });
+        let receiving = journal.clone().filter(|_| receive);
+        let bot = build(&agent, None, receiving).await;
+        let client = bot.client();
+        if let Some(pn) = client.pn() {
+            agent.status.send_modify(|s| {
+                s.whatsapp = WhatsApp::Connecting;
+                s.link_id = Some(link_id(&client));
+                s.receive = Some(receive);
+                s.phone = Some(pn.user.to_string());
+            });
+            if stop.is_none() {
+                let _ = agent.client.set(client.clone());
+                whatsapp = Some((client, bot.spawn()));
+            }
+        }
+    }
+    if let Some(reason) = stop {
+        warn(
+            "stop marker present, not connecting",
+            json!({"reason": reason}),
+        );
+        agent.set_whatsapp(WhatsApp::Stopped, Some(&reason));
+    }
+    let serving = product::serve(&inbox, agent.status.subscribe(), journal);
+    // One listener for the whole loop: a new one each turn would miss a Ctrl-C that
+    // comes during a shutdown below.
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(serving, ctrl_c);
+    loop {
+        tokio::select! {
+            () = &mut serving => {
+                error("pair this computer again to go on", json!({}));
+                EXIT.store(EXIT_ERR, Ordering::SeqCst);
+                break;
+            }
+            _ = &mut ctrl_c => {
+                info("stopping", json!({}));
+                break;
+            }
+            _ = agent.offline_done.notified() => {
+                if let (Some((client, _)), false) = (&whatsapp, agent.stopped.load(Ordering::SeqCst)) {
+                    set_unavailable(client).await;
+                }
+            }
+            _ = agent.over.notified() => {
+                if let Some((_, handle)) = whatsapp.take() {
+                    shutdown(handle, &agent).await;
+                }
+                let state = agent.status.borrow().whatsapp;
+                if !matches!(state, WhatsApp::Stopped | WhatsApp::Unlinking) {
+                    error("WhatsApp's connection is over; run again to reconnect", json!({}));
+                    EXIT.store(EXIT_ERR, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((client, handle)) = whatsapp {
+        client.set_auto_reconnect(false);
+        shutdown(handle, &agent).await;
+    }
+}
+
+/// Names this link and no other: every link makes new keys.
+fn link_id(client: &Client) -> String {
+    use sha2::Digest as _;
+    let device = client.persistence_manager().get_device_snapshot();
+    let key = device.identity_key.public_key.public_key_bytes();
+    hex::encode(&sha2::Sha256::digest(key)[..16])
+}
+
 async fn cmd_logout(args: &[String]) {
     let local_only = match args {
         [] => false,
@@ -894,6 +1094,7 @@ async fn cmd_logout(args: &[String]) {
         );
         None
     });
+    let journal = journal.map(|journal| Arc::new(Mutex::new(journal)));
     let bot = build(&agent, None, journal).await;
     let client = bot.client();
     let Some(pn) = client.pn() else {
@@ -946,24 +1147,30 @@ async fn cmd_status() {
     if let Some(r) = read_stop() {
         warn("stop marker present", json!({"reason": r}));
     }
+    let paired = inbox_path().exists();
+    // Null when the journal cannot say.
+    let (receive, waiting) = match open_journal() {
+        Ok(Some(journal)) => (journal.receive().ok(), journal.waiting().ok()),
+        Ok(None) => (Some(false), Some(0)),
+        Err(e) => {
+            warn("journal not readable", json!({"err": sqlite_code(&e)}));
+            (None, None)
+        }
+    };
     if !db_path().exists() {
-        return info("status", json!({"linked": false}));
+        return info(
+            "status",
+            json!({"linked": false, "to_hand_over": waiting, "paired": paired}),
+        );
     }
     // Opens the store only; no connection.
     let agent = Agent::new();
-    let journal = receiving();
-    if let Err(e) = &journal {
-        warn("journal not readable", json!({"err": sqlite_code(e)}));
-    }
-    // Null when the journal cannot say.
-    let receive = journal.as_ref().ok().map(Option::is_some);
-    let waiting = journal.ok().flatten().and_then(|j| j.waiting().ok());
     let bot = build(&agent, None, None).await;
     let client = bot.client();
     let pn = client.pn();
     info(
         "status",
-        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "device_props_os": "rust (library default)"}),
+        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired, "device_props_os": "rust (library default)"}),
     );
     drop(bot);
 }
@@ -998,6 +1205,17 @@ async fn shutdown(handle: BotHandle, agent: &Agent) {
     }
 }
 
+/// The file itself goes last, so a failure is met again the next time.
+fn remove_journal() -> std::io::Result<()> {
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        match std::fs::remove_file(format!("{}{suffix}", journal_path().display())) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn remove_session() {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", db_path().display()));
@@ -1013,6 +1231,10 @@ fn usage() {
                                             link as a companion (QR by default);
                                             --receive journals its one-to-one chats
   grimstroke send [--wait <secs>] [--no-typing] <phone|self> <text>
+  grimstroke pair [--replace] <address> <code>
+                                            pair with the product's inbox; --replace
+                                            deletes what another inbox had yet to take
+  grimstroke run                            stay connected to WhatsApp and the product
   grimstroke status                         local session info (no network)
   grimstroke logout [--local-only]          unlink from the phone, delete session
   grimstroke wamid <wamid.…>                decode a Cloud API wamid (no network)
@@ -1063,11 +1285,11 @@ fn main() {
             cmd_wamid(&args);
             std::process::exit(EXIT.load(Ordering::SeqCst));
         }
-        "link" | "send" | "logout" | "status" => {}
+        "link" | "send" | "pair" | "run" | "logout" | "status" => {}
         _ => usage_exit(),
     }
-    if cmd != "logout"
-        && cmd != "status"
+    // `run` reads the marker itself: it tells the product, and does not connect.
+    if matches!(cmd.as_str(), "link" | "send")
         && !force
         && let Some(r) = read_stop()
     {
@@ -1099,6 +1321,8 @@ fn main() {
         match cmd.as_str() {
             "link" => cmd_link(&args).await,
             "send" => cmd_send(&args).await,
+            "pair" => cmd_pair(&args).await,
+            "run" => cmd_run(&args).await,
             "logout" => cmd_logout(&args).await,
             "status" => cmd_status().await,
             _ => unreachable!(),

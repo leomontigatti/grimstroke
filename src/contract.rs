@@ -1,9 +1,49 @@
-//! The frames of docs/contract.md that carry the number's messages to the product.
+//! The frames of docs/contract.md that grimstroke sends to the product.
 
 use serde::{Deserialize, Serialize};
 
 /// The longest text handed over; docs/contract.md § `message`.
 pub const MAX_TEXT_CHARS: usize = 65_536;
+
+/// The whole state of the link; docs/contract.md § Status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename = "status")]
+pub struct Status {
+    pub whatsapp: WhatsApp,
+    pub reason: Option<String>,
+    pub link_id: Option<String>,
+    pub receive: Option<bool>,
+    pub phone: Option<String>,
+    /// Always null until the product can start a link.
+    pub qr: Option<()>,
+    pub history_progress: Option<u32>,
+    pub agent_version: &'static str,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            whatsapp: WhatsApp::Unlinked,
+            reason: None,
+            link_id: None,
+            receive: None,
+            phone: None,
+            qr: None,
+            history_progress: None,
+            agent_version: env!("CARGO_PKG_VERSION"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhatsApp {
+    Unlinked,
+    Connecting,
+    Connected,
+    Unlinking,
+    Stopped,
+}
 
 /// Names a message: ids alone are not unique across chats and senders.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

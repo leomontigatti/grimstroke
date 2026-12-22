@@ -15,7 +15,7 @@ A diff that touches any of these goes to the full review:
 - **What reaches a log**: redaction and masking in `src/logic.rs`.
 - **Customers' messages**: what is handed over and what is dropped
   (`src/receive.rs`), and what is on disk until then (`src/journal.rs`,
-  `src/contract.rs`).
+  `src/contract.rs`), and who gets it and the token (`src/product.rs`).
 - **Dependencies and toolchain**: `Cargo.toml`, `Cargo.lock`,
   `rust-toolchain.toml` (ADR-0001).
 - **The gates**: workflows, the git hook, the PR-title script and this file.
@@ -25,7 +25,7 @@ The paths, for `review.py`:
 ```review-paths
 full connection and anti-ban: ^src/main\.rs$
 full logs and redaction: ^src/logic\.rs$
-full customers' messages: ^src/(contract|journal|receive)\.rs$
+full customers' messages: ^src/(contract|journal|product|receive)\.rs$
 full dependencies: ^Cargo\.(toml|lock)$
 full dependencies: ^rust-toolchain\.toml$
 full checks: ^\.github/workflows/
@@ -79,7 +79,7 @@ lands, the product's queue feeds it continuously.
 ## Breadth
 
 - **Every exit path.** A change to how the agent stops, links or sends is
-  checked on each command (`link`, `send`, `logout`, `status`) and each exit
+  checked on each command (`link`, `send`, `pair`, `run`, `logout`, `status`) and each exit
   code.
 - **Every platform.** Paths, file permissions, locks and signals are checked
   for Windows as well as Linux (CI's `test` job runs the tests on Windows, not
