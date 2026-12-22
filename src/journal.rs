@@ -94,8 +94,10 @@ impl Journal {
     /// The mode of a new link. History the last link was still to fetch went with it,
     /// and so did the record of what it sent.
     pub fn set_receive(&self, on: bool) -> Result<()> {
-        self.db
-            .execute_batch("DELETE FROM history; DELETE FROM sent;")?;
+        self.db.execute_batch(
+            "DELETE FROM history; DELETE FROM sent;
+             INSERT OR REPLACE INTO setting VALUES ('linked_at', unixepoch());",
+        )?;
         self.db.execute(
             "INSERT OR REPLACE INTO setting VALUES ('receive', ?1)",
             [if on { "on" } else { "off" }],
@@ -137,6 +139,18 @@ impl Journal {
                 },
             )
             .optional()
+    }
+
+    /// Whether chats may still turn up in this link's history: it is new, so the phone
+    /// may not have sent any yet, or some is still to be read.
+    pub fn history_coming(&self) -> Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history WHERE notification IS NOT NULL)
+                 OR EXISTS (SELECT 1 FROM setting WHERE name = 'linked_at'
+                            AND unixepoch() - value < 600)",
+            [],
+            |r| r.get(0),
+        )
     }
 
     /// Whether this link was asked to send this before, and what came of it.
@@ -489,6 +503,11 @@ mod tests {
         j.record(vec![entry(Some("2"), phone, "C")]).unwrap();
         assert_eq!(lid(&j, "pn:5491112345678"), Some(Some("1".into())));
         assert_eq!(lid(&j, "lid:3"), None);
+        // And on again, to someone known by it alone: now it is theirs.
+        j.record(vec![entry(Some("2"), Some("5491100000000"), "D")])
+            .unwrap();
+        j.record(vec![entry(None, phone, "E")]).unwrap();
+        assert_eq!(lid(&j, "pn:5491112345678"), Some(None));
 
         // Another number starts with no chats; the same one keeps them.
         j.linked_to("5491187654321").unwrap();

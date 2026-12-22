@@ -122,6 +122,12 @@ pub enum SendStatus {
     Unknown,
 }
 
+impl SendStatus {
+    pub fn failed(error: SendError) -> Self {
+        Self::Failed { error, code: None }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SendError {

@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
@@ -157,6 +157,8 @@ struct Agent {
     paired: Notify,
     pair_failed: Notify,
     acked: Notify,
+    /// How many times WhatsApp connected: the number of the connection now.
+    connection: AtomicU64,
     /// WhatsApp will not be connected to again by this process.
     over: Notify,
     status: watch::Sender<Status>,
@@ -186,6 +188,7 @@ impl Agent {
             status: watch::Sender::default(),
             stopped: AtomicBool::new(false),
             disconnects: AtomicU32::new(0),
+            connection: AtomicU64::new(0),
             passkey: AtomicBool::new(false),
         })
     }
@@ -341,6 +344,7 @@ impl EventHandler for Handler {
             Event::Connected(_) => {
                 info("connected", json!({"t": a.t()}));
                 a.st.lock().unwrap().draining = Some(Instant::now());
+                a.connection.fetch_add(1, Ordering::SeqCst);
                 a.set_whatsapp(WhatsApp::Connected, None);
                 a.connected.notify_one();
             }
@@ -904,14 +908,8 @@ async fn cmd_send(args: &[String]) {
 
     if typing {
         let d = typing_duration(&text, rand::random::<f64>());
-        if let Err(e) = client.chatstate().send_composing(&jid).await {
-            warn("composing failed", json!({"err": redact(&e.to_string())}));
-        }
         info("typing", json!({"for": ms(d)}));
-        tokio::time::sleep(d).await;
-        if let Err(e) = client.chatstate().send_paused(&jid).await {
-            warn("paused failed", json!({"err": redact(&e.to_string())}));
-        }
+        show_typing(&client, &jid, d).await;
     }
 
     let sent_at = Instant::now();
@@ -954,6 +952,16 @@ async fn cmd_send(args: &[String]) {
     }
     info("send done", json!({"total": agent.t()}));
     shutdown(handle, &agent).await;
+}
+
+async fn show_typing(client: &Client, to: &Jid, time: Duration) {
+    if let Err(e) = client.chatstate().send_composing(to).await {
+        warn("composing failed", json!({"err": redact(&e.to_string())}));
+    }
+    tokio::time::sleep(time).await;
+    if let Err(e) = client.chatstate().send_paused(to).await {
+        warn("paused failed", json!({"err": redact(&e.to_string())}));
+    }
 }
 
 async fn cmd_pair(args: &[String]) {
@@ -1030,6 +1038,10 @@ async fn cmd_run(args: &[String]) {
         let bot = build(&agent, None, receiving).await;
         let client = bot.client();
         if let Some(pn) = client.pn() {
+            // Again, in case linking was cut off before it could.
+            if let Err(e) = journal.lock().unwrap().linked_to(&pn.user) {
+                fatal("journal write failed", json!({"err": sqlite_code(&e)}));
+            }
             agent.status.send_modify(|s| {
                 s.whatsapp = WhatsApp::Connecting;
                 s.link_id = Some(link_id(&client));
@@ -1050,7 +1062,8 @@ async fn cmd_run(args: &[String]) {
         agent.set_whatsapp(WhatsApp::Stopped, Some(&reason));
     }
     let inbox = Arc::new(inbox);
-    let (asked, asks) = mpsc::channel(100);
+    let (asked, asks) = mpsc::unbounded_channel();
+    let connection = Arc::<AtomicU64>::default();
     let (tell, answers) = mpsc::unbounded_channel();
     let sender = sender::Sender {
         number: Number(agent.clone()),
@@ -1058,10 +1071,15 @@ async fn cmd_run(args: &[String]) {
         journal: journal.clone(),
         status: agent.status.subscribe(),
         answers: tell,
+        connection: connection.clone(),
         next: tokio::time::Instant::now(),
     };
     tokio::spawn(sender.run(asks));
-    let wire = product::Wire { asked, answers };
+    let wire = product::Wire {
+        asked,
+        connection,
+        answers,
+    };
     let serving = product::serve(&inbox, agent.status.subscribe(), journal, wire);
     // One listener for the whole loop: a new one each turn would miss a Ctrl-C that
     // comes during a shutdown below.
@@ -1107,34 +1125,29 @@ struct Number(Arc<Agent>);
 
 #[async_trait::async_trait]
 impl sender::Number for Number {
-    async fn ready(&self) -> bool {
+    async fn ready(&self) -> Option<u64> {
         loop {
+            // Before the state: a reconnect in between then counts as one.
+            let connection = self.0.connection.load(Ordering::SeqCst);
             let state = self.0.status.borrow().whatsapp;
             match state {
                 WhatsApp::Connected => {
                     // As `send`: the offline backlog first, but not for ever.
                     let since = self.0.st.lock().unwrap().draining;
                     if since.is_none_or(|since| since.elapsed() > Duration::from_secs(20)) {
-                        return true;
+                        return Some(connection);
                     }
                 }
                 WhatsApp::Connecting => {}
-                WhatsApp::Unlinked | WhatsApp::Unlinking | WhatsApp::Stopped => return false,
+                WhatsApp::Unlinked | WhatsApp::Unlinking | WhatsApp::Stopped => return None,
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
     async fn typing(&self, to: &Jid, time: Duration) {
-        let Some(client) = self.0.client.get() else {
-            return;
-        };
-        if let Err(e) = client.chatstate().send_composing(to).await {
-            warn("composing failed", json!({"err": redact(&e.to_string())}));
-        }
-        tokio::time::sleep(time).await;
-        if let Err(e) = client.chatstate().send_paused(to).await {
-            warn("paused failed", json!({"err": redact(&e.to_string())}));
+        if let Some(client) = self.0.client.get() {
+            show_typing(client, to, time).await;
         }
     }
 
@@ -1155,7 +1168,16 @@ impl sender::Number for Number {
         let upload = match client.upload(file, kind, Default::default()).await {
             Ok(upload) => upload,
             Err(e) => {
-                warn("upload failed", json!({"err": redact(&e.to_string())}));
+                use whatsapp_rust::ClientUploadError as E;
+                // Their text can hold what the server said, or an address with a key.
+                let why = match &e {
+                    E::Status { status, .. } => status.status.to_string(),
+                    E::Session(e) => redact(&e.to_string()),
+                    E::Http(_) => "http".into(),
+                    E::NoHosts | E::AllHostsFailed => "no host took it".into(),
+                    _ => "unexpected".into(),
+                };
+                warn("upload failed", json!({"err": why}));
                 return None;
             }
         };
@@ -1191,10 +1213,7 @@ impl sender::Number for Number {
         message_id: &str,
         message: whatsapp_rust::waproto::whatsapp::Message,
     ) -> SendStatus {
-        let not_sent = SendStatus::Failed {
-            error: contract::SendError::NotSent,
-            code: None,
-        };
+        let not_sent = SendStatus::failed(contract::SendError::NotSent);
         let Some(client) = self.0.client.get() else {
             return not_sent;
         };
@@ -1257,7 +1276,8 @@ impl sender::Number for Number {
                     "read receipt failed",
                     json!({"err": redact(&e.to_string())}),
                 );
-                false
+                // Ids WhatsApp could never have given stay so.
+                matches!(e, whatsapp_rust::ReceiptError::MessageRef(_))
             }
         }
     }

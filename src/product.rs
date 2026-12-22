@@ -11,6 +11,7 @@ use sha2::Digest as _;
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, watch};
@@ -174,7 +175,11 @@ fn bearer(token: &str) -> Option<HeaderValue> {
 /// Between the connection and what acts on the product's frames.
 pub struct Wire {
     /// `send` and `read` frames, as they come.
-    pub asked: mpsc::Sender<Value>,
+    /// Each has the number of the connection it came on.
+    pub asked: mpsc::UnboundedSender<(u64, Value)>,
+    /// The connection now. What an earlier one asked, and nobody has started on, the
+    /// product asks again.
+    pub connection: Arc<AtomicU64>,
     /// Their answers. One lost with the connection is asked for again.
     pub answers: mpsc::UnboundedReceiver<String>,
 }
@@ -223,6 +228,7 @@ async fn session(
         Err(_) => return End::Lost("timeout".into()),
     };
     info("product connected", json!({}));
+    let connection = wire.connection.fetch_add(1, Ordering::SeqCst) + 1;
     let added: Arc<Notify> = journal.lock().unwrap().added.clone();
     let mut ping = tokio::time::interval_at(Instant::now() + PING, PING);
     let mut heard_at = Instant::now();
@@ -272,9 +278,8 @@ async fn session(
                             unanswered = None;
                         }
                     }
-                    Some("send" | "read") if wire.asked.try_send(frame.clone()).is_err() => {
-                        // It comes again on the next connection.
-                        warn("too many frames waiting; one dropped", json!({}));
+                    Some("send" | "read") => {
+                        let _ = wire.asked.send((connection, frame));
                     }
                     _ => {}
                 }
@@ -443,10 +448,20 @@ mod tests {
         }
     }
 
-    fn wire() -> (Wire, mpsc::Receiver<Value>, mpsc::UnboundedSender<String>) {
-        let (asked, asks) = mpsc::channel(1);
+    fn wire() -> (
+        Wire,
+        mpsc::UnboundedReceiver<(u64, Value)>,
+        mpsc::UnboundedSender<String>,
+    ) {
+        let (asked, asks) = mpsc::unbounded_channel();
         let (answer, answers) = mpsc::unbounded_channel();
-        (Wire { asked, answers }, asks, answer)
+        let connection = Arc::default();
+        let wire = Wire {
+            asked,
+            connection,
+            answers,
+        };
+        (wire, asks, answer)
     }
 
     fn journal() -> Arc<Mutex<Journal>> {
@@ -576,7 +591,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_send_goes_in_and_its_answer_comes_out() {
+    async fn a_send_is_passed_on_and_a_waiting_answer_follows_status() {
         let (product, inbox) = Product::new().await;
         let (_status, statuses) = watch::channel(Status::default());
         let (wire, mut asks, answer) = wire();
@@ -588,7 +603,8 @@ mod tests {
             assert_eq!(frame(&mut socket).await["type"], "send_result");
             let send = r#"{"type":"send"}"#.to_string();
             socket.send(Message::text(send)).await.unwrap();
-            assert_eq!(asks.recv().await.unwrap()["type"], "send");
+            let (connection, frame) = asks.recv().await.unwrap();
+            assert_eq!((connection, &frame["type"]), (1, &json!("send")));
         };
         tokio::select! {
             _ = serve(&inbox, statuses, journal(), wire) => panic!("the pairing was not revoked"),
