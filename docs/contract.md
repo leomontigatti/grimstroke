@@ -13,8 +13,9 @@ endpoints, all HTTPS (plain HTTP only to a loopback address, for tests):
 | `GET <url>/connect` | The WebSocket everything else runs on |
 | `PUT` and `GET <url>/media/<media_id>` | Files, both ways |
 
-Redirects are not followed, so the token goes nowhere else. Times (`at`, `expires_at`) are Unix milliseconds, UTC. Phones are digits only,
-with the country code.
+Redirects are not followed, so the token goes nowhere else. Times (`at`,
+`expires_at`) are Unix milliseconds, UTC. Phones are digits only, with the
+country code.
 
 ## Pairing
 
@@ -111,7 +112,8 @@ messages are late and replies are waiting.
 
 Starts a link, with receive mode on or off. The product sends it only after the
 business has accepted that this is unofficial and can get the number banned, and
-with `receive` true only when nothing else reads the number for it. Ignored unless `whatsapp` is `unlinked`. After `qr_expired`, a person asks again.
+with `receive` true only when nothing else reads the number for it. Ignored
+unless `whatsapp` is `unlinked`. After `qr_expired`, a person asks again.
 
 ```json
 { "type": "unlink" }
@@ -292,10 +294,11 @@ both directions, and either side can check what it got.
     at the phone first. A receipt for it later proves it went out.
 
   To try again, a person sends a new message with a new `message_id`.
-- **After the WebSocket reconnects**, the product waits for the first
-  `status`, then sends the unanswered `send` again, unchanged. grimstroke records each one before sending it, so it repeats
-  the result, or answers `unknown`, and never sends it a second time. When only
-  WhatsApp drops, the product waits: the result still comes.
+- **After the WebSocket reconnects**, the product waits for the first `status`,
+  then sends the unanswered `send` again, unchanged. grimstroke records each one
+  before sending it, so it repeats the result, or answers `unknown`, and never
+  sends it a second time. When only WhatsApp drops, the product waits: the
+  result still comes.
 - **`link_id`** is the one in `status`, and any other fails with `stale_link`.
   The record of what was sent ends with its link. So when `link_id` changes, an
   unanswered `send` is `unknown` and is not sent again, and `stale_link` in
