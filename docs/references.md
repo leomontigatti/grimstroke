@@ -49,7 +49,9 @@ watched receipts on Linux, in December 2026. What it showed about the library:
 - **History sync**: with receive off, `skip_history_sync()` acks each
   notification so the phone stops retrying, and downloads nothing. The offline
   backlog is drained (up to 20 s) before sending, then ignored. With receive on,
-  the library's durability hooks write both to the journal before the ack.
+  the library's durability hooks write both to the journal before the ack. `run`
+  downloads the files they name one at a time, resting 1 to 3 s between them, new
+  ones before history.
 - **NACKs**: `send()` returns `Ok` even when the server refuses the message. The
   code arrives only on `Event::ServerAck.error`, so the agent watches the
   ServerAck for its own id. The library names the codes: 463 is

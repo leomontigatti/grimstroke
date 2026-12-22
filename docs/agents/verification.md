@@ -105,6 +105,16 @@ refused, the spacing. On a real number, the owner's run: a text, a photo, a docu
 and a voice note each arrive once and answer `sent`; a `read` turns the ticks blue
 on the customer's side.
 
+### Files to the product
+
+Paths: `src/files.rs`, `src/main.rs` (`Sides`), `src/product.rs` (`put`),
+`src/journal.rs` (`media`).
+
+The tests play both sides: the order, what is kept and tried again, and what is told
+in place of a file. The download itself is only proven on a real number, the owner's
+run: a photo, a document and a voice note sent to the number each reach the product,
+and `status` ends with `"to_hand_over":0`.
+
 ### Link, send and stop
 
 Paths: `src/main.rs` (`cmd_link`, `cmd_send`, `handle_event`), `src/logic.rs`

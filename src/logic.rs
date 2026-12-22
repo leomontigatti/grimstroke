@@ -49,6 +49,11 @@ pub fn send_gap(r: f64) -> Duration {
     Duration::from_secs_f64(2.0 + 4.0 * r)
 }
 
+/// The rest between two downloads: linking can bring thousands. `r` in [0,1).
+pub fn fetch_gap(r: f64) -> Duration {
+    Duration::from_secs_f64(1.0 + 2.0 * r)
+}
+
 // ---------- stop-on-error codes ----------
 
 pub const STOP_REASONS: [&str; 5] = [

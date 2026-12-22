@@ -2,7 +2,7 @@
 //! before WhatsApp is told the message arrived, and leaves only when the product
 //! has it (docs/adr/0003-receive-mode-one-reader-at-a-time.md).
 
-use crate::contract::Item;
+use crate::contract::{Item, Unavailable};
 use crate::receive::{Contact, Entry, history};
 use rusqlite::{Connection, OptionalExtension as _, Result, Transaction, params};
 use std::path::Path;
@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS item (
 );
 CREATE TABLE IF NOT EXISTS media (
     media_id TEXT PRIMARY KEY,
-    source BLOB NOT NULL
+    source BLOB NOT NULL,
+    mime TEXT NOT NULL,
+    history INTEGER NOT NULL,
+    file BLOB -- once fetched, when the product could not take it yet
 );
 CREATE TABLE IF NOT EXISTS contact (
     chat_id TEXT PRIMARY KEY,
@@ -56,6 +59,16 @@ pub struct Journal {
     db: Connection,
     /// Told when there is something new to hand over.
     pub added: Arc<Notify>,
+    /// Told when there are new files to fetch.
+    pub files_added: Arc<Notify>,
+}
+
+/// A file the product has yet to get.
+pub struct WaitingFile {
+    pub media_id: String,
+    pub mime: String,
+    /// Its bytes on this disk: 0 when it is still to be fetched.
+    pub kept: i64,
 }
 
 /// The oldest items, as the JSON the product gets.
@@ -76,6 +89,7 @@ impl Journal {
         Ok(Self {
             db,
             added: Arc::default(),
+            files_added: Arc::default(),
         })
     }
 
@@ -226,13 +240,69 @@ impl Journal {
     pub fn taken(&mut self, seq: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO media
-             SELECT json_extract(json, '$.media.media_id'), source FROM item
-             WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq",
+            "INSERT INTO media (media_id, source, mime, history)
+             SELECT json_extract(json, '$.media.media_id'), source,
+                    json_extract(json, '$.media.mime'), json_extract(json, '$.history')
+             FROM item WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq
+             ON CONFLICT DO UPDATE SET source = excluded.source,
+                                       history = min(history, excluded.history)",
             [seq],
         )?;
         tx.execute("DELETE FROM item WHERE seq <= ?1", [seq])?;
-        tx.commit()
+        tx.commit()?;
+        self.files_added.notify_one();
+        Ok(())
+    }
+
+    /// The files the product has yet to get, history last.
+    pub fn waiting_files(&self) -> Result<Vec<WaitingFile>> {
+        self.db
+            .prepare_cached(
+                "SELECT media_id, mime, coalesce(length(file), 0) FROM media
+                 ORDER BY history, rowid",
+            )?
+            .query_map([], |r| {
+                Ok(WaitingFile {
+                    media_id: r.get(0)?,
+                    mime: r.get(1)?,
+                    kept: r.get(2)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn file_source(&self, media_id: &str) -> Result<Vec<u8>> {
+        let query = "SELECT source FROM media WHERE media_id = ?1";
+        self.db.query_row(query, [media_id], |r| r.get(0))
+    }
+
+    pub fn kept_file(&self, media_id: &str) -> Result<Option<Vec<u8>>> {
+        let query = "SELECT file FROM media WHERE media_id = ?1";
+        self.db.query_row(query, [media_id], |r| r.get(0))
+    }
+
+    pub fn keep_file(&self, media_id: &str, file: &[u8]) -> Result<()> {
+        let update = "UPDATE media SET file = ?2 WHERE media_id = ?1";
+        self.db.execute(update, params![media_id, file])?;
+        Ok(())
+    }
+
+    /// The product has it.
+    pub fn file_stored(&self, media_id: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM media WHERE media_id = ?1", [media_id])?;
+        Ok(())
+    }
+
+    /// It never comes: the product is told so in its place.
+    pub fn file_unavailable(&mut self, media_id: &str, reason: Unavailable) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM media WHERE media_id = ?1", [media_id])?;
+        let media_id = media_id.into();
+        insert(&tx, &Item::MediaUnavailable { media_id, reason }, None)?;
+        tx.commit()?;
+        self.added.notify_one();
+        Ok(())
     }
 
     /// Keeps a history notification until its messages are here. One already settled

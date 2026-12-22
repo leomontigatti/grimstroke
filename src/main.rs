@@ -5,13 +5,15 @@
 //! One-shot commands, and `run`, which stays connected to WhatsApp and the product.
 
 mod contract;
+mod files;
 mod journal;
 mod logic;
 mod product;
 mod receive;
 mod sender;
 
-use contract::{Content, SendStatus, Status, WhatsApp};
+use contract::{Content, MAX_FILE, SendStatus, Status, Unavailable, WhatsApp};
+use files::{Fetched, Put};
 use journal::Journal;
 use logic::*;
 use serde_json::{Value, json};
@@ -1084,6 +1086,11 @@ async fn cmd_run(args: &[String]) {
         next: tokio::time::Instant::now(),
     };
     tokio::spawn(sender.run(asks));
+    let sides = Sides {
+        agent: agent.clone(),
+        inbox: inbox.clone(),
+    };
+    tokio::spawn(files::run(sides, journal.clone(), agent.status.subscribe()));
     let wire = product::Wire {
         asked,
         connection,
@@ -1289,6 +1296,70 @@ impl sender::Number for Number {
                 matches!(e, whatsapp_rust::ReceiptError::MessageRef(_))
             }
         }
+    }
+}
+
+/// Where files come from, and where they go.
+struct Sides {
+    agent: Arc<Agent>,
+    inbox: Arc<product::Inbox>,
+}
+
+#[async_trait::async_trait]
+impl files::Sides for Sides {
+    async fn fetch(&self, source: &[u8]) -> Fetched {
+        use whatsapp_rust::ErrorChainExt as _;
+        use whatsapp_rust::download::{
+            ClientDownloadError as E, DownloadLimits, DownloadPolicyError, Downloadable,
+        };
+        use whatsapp_rust::waproto::whatsapp as wa;
+        let Some(client) = self.agent.client.get() else {
+            return Fetched::Later;
+        };
+        let Ok(message) = wa::Message::decode_from_slice(source) else {
+            return Fetched::Never(Unavailable::Failed);
+        };
+        let base = message.get_base_message();
+        let file: &dyn Downloadable = if let Some(image) = base.image_message.as_option() {
+            image
+        } else if let Some(document) = base.document_message.as_option() {
+            document
+        } else if let Some(audio) = base.audio_message.as_option() {
+            audio
+        } else {
+            return Fetched::Never(Unavailable::Failed);
+        };
+        if file.file_length().is_some_and(|size| size > MAX_FILE) {
+            return Fetched::Never(Unavailable::TooLarge);
+        }
+        // Encrypted it is a little longer. The library checks the file is the one the
+        // message names.
+        let limits = DownloadLimits::new(MAX_FILE + 1024, MAX_FILE);
+        let e = match client.download(file, limits).await {
+            Ok(file) => return Fetched::File(file),
+            Err(e) => e,
+        };
+        warn("download failed", json!({"err": redact(&e.to_string())}));
+        match e {
+            E::ResourcePolicy(DownloadPolicyError::LimitExceeded { .. }) => {
+                Fetched::Never(Unavailable::TooLarge)
+            }
+            E::ReferenceRejected(_) => Fetched::Never(Unavailable::Expired),
+            E::Preparation(_) => Fetched::Never(Unavailable::Failed),
+            e if e
+                .sources()
+                .any(|e| e.is::<whatsapp_rust::wacore::download::MediaDecryptionError>()) =>
+            {
+                Fetched::Broken
+            }
+            _ => Fetched::Later,
+        }
+    }
+
+    async fn put(&self, media_id: &str, mime: &str, file: Arc<Vec<u8>>) -> Put {
+        let (inbox, id, mime) = (self.inbox.clone(), media_id.to_string(), mime.to_string());
+        let putting = tokio::task::spawn_blocking(move || inbox.put(&id, &mime, &file));
+        putting.await.unwrap_or(Put::Later)
     }
 }
 
