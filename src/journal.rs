@@ -80,7 +80,9 @@ impl Journal {
         Ok(value.as_deref() == Some("on"))
     }
 
+    /// The mode of a new link. History the last link was still to fetch went with it.
     pub fn set_receive(&self, on: bool) -> Result<()> {
+        self.db.execute("DELETE FROM history", [])?;
         self.db.execute(
             "INSERT OR REPLACE INTO setting VALUES ('receive', ?1)",
             [if on { "on" } else { "off" }],
@@ -490,6 +492,15 @@ mod tests {
         let seq = j.batch().unwrap().unwrap().seq;
         j.taken(seq).unwrap();
         assert_eq!((j.batch().unwrap(), j.waiting().unwrap()), (None, 1));
+    }
+
+    #[test]
+    fn a_new_link_does_not_wait_for_the_last_ones_history() {
+        let j = journal();
+        let key = HistorySyncKey::new("c", "s", "i");
+        j.expect_history(&key, b"n").unwrap();
+        j.set_receive(true).unwrap();
+        assert_eq!(j.unfinished_history().unwrap(), []);
     }
 
     #[test]

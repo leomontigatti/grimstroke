@@ -124,10 +124,10 @@ fn ms(d: Duration) -> String {
 fn stop_path() -> PathBuf {
     dir().join("stop.json")
 }
+/// The signal that stopped the agent, until a person deletes the file.
 fn read_stop() -> Option<String> {
-    std::fs::read_to_string(stop_path())
-        .ok()
-        .map(|s| s.trim().to_string())
+    let marker = std::fs::read_to_string(stop_path()).ok()?;
+    Some(stop_reason(&marker))
 }
 
 // ---------- shared agent state + event handler ----------
@@ -308,6 +308,9 @@ async fn finish_history(client: &Arc<Client>, agent: &Agent) {
         Ok(unfinished) => unfinished,
         Err(e) => return error("journal read failed", json!({"err": sqlite_code(&e)})),
     };
+    if unfinished.is_empty() {
+        return;
+    }
     for (key, notification) in unfinished {
         if let Err(e) = client
             .replay_history_sync_notification(&key, &notification)
@@ -319,15 +322,9 @@ async fn finish_history(client: &Arc<Client>, agent: &Agent) {
             );
         }
     }
-    // A chunk fetched again brought its old progress, and no later one clears it.
-    if let Ok(true) = journal
-        .lock()
-        .unwrap()
-        .unfinished_history()
-        .map(|u| u.is_empty())
-    {
-        agent.status.send_modify(|s| s.history_progress = None);
-    }
+    // A chunk fetched again brought its old progress, and maybe none follows to clear
+    // it. One that does arrive sets it again.
+    agent.status.send_modify(|s| s.history_progress = None);
 }
 
 struct Handler(Arc<Agent>);
@@ -977,6 +974,7 @@ async fn cmd_pair(args: &[String]) {
                 );
             }
             remove_journal().unwrap_or_else(|e| {
+                let _ = std::fs::remove_file(&staged);
                 fatal("delete journal", json!({"err": format!("{:?}", e.kind())}))
             });
         }
@@ -997,8 +995,7 @@ async fn cmd_run(args: &[String]) {
         Err(e) => fatal("read pairing", json!({"err": format!("{:?}", e.kind())})),
     };
     let agent = Agent::new();
-    // A stop outlives the process, until a person deletes its file.
-    let stop = read_stop().map(|marker| stop_reason(&marker));
+    let stop = read_stop();
     let mut whatsapp = None;
     // What an earlier link left is this inbox's too, linked now or not.
     let journal = journal_or_exit(open_journal());
