@@ -755,6 +755,7 @@ mod tests {
         let conversation = proto!(wa::Conversation {
             id: "123456789@lid".into(),
             messages: vec![
+                row("D2", 5, edit("C")),
                 row("D", 4, edit("C")),
                 row("B2", 3, edit("B")),
                 row("B", 2, wa::Message::text("old".to_string())),
@@ -774,6 +775,7 @@ mod tests {
                 ["edit", "B", "new", 3000],
                 ["message", "C", "new", 4000],
                 ["edit", "C", "new", 4000],
+                ["edit", "C", "new", 5000],
             ])
         );
     }

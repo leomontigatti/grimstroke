@@ -309,13 +309,13 @@ impl Agent {
             let _ = run.send(event);
         }
     }
-    /// Only a live link moves between these two: a stop, or an end the product was
-    /// told of, stays.
     /// Whether sends can go out as far as the offline backlog goes.
     fn drained(&self) -> bool {
         let since = self.st.lock().unwrap().draining;
         since.is_none_or(|s| s.elapsed() > Duration::from_secs(20))
     }
+    /// Only a live link moves between these two: a stop, or an end the product was
+    /// told of, stays.
     fn set_online(&self, online: bool) {
         if self.done.load(Ordering::SeqCst) {
             return;
