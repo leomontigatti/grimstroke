@@ -581,10 +581,15 @@ fn report_passkey_json(raw: &str) {
 
 // ---------- building the bot ----------
 
+/// A journal that cannot be looked at counts as there: opening it says what is wrong.
+fn journal_exists() -> bool {
+    !matches!(journal_path().try_exists(), Ok(false))
+}
+
 /// The journal, when this number was linked with receive on. A journal that cannot
 /// be read is an error, since going on could lose what WhatsApp holds for it.
 fn receiving() -> rusqlite::Result<Option<Journal>> {
-    if !journal_path().exists() {
+    if !journal_exists() {
         return Ok(None);
     }
     let journal = Journal::open(&journal_path())?;
@@ -697,7 +702,7 @@ async fn cmd_link(args: &[String]) {
             );
         }
     }
-    if receive || journal_path().exists() {
+    if receive || journal_exists() {
         Journal::open(&journal_path())
             .and_then(|j| j.set_receive(receive))
             .unwrap_or_else(|e| fatal("write journal", json!({"err": sqlite_code(&e)})));

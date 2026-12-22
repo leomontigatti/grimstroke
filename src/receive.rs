@@ -237,10 +237,15 @@ pub fn history(conversation: &wa::Conversation) -> Vec<Entry> {
     // Newest first on the wire. The sort is stable, so a tie keeps its order.
     entries.reverse();
     entries.sort_by_key(|(at, _)| *at);
-    entries
+    let mut entries: Vec<Entry> = entries
         .into_iter()
         .flat_map(|(_, e): (_, Vec<_>)| e)
-        .collect()
+        .collect();
+    // The journal keeps the first name history gives, so give the newest at once.
+    if let Some(name) = entries.iter().rev().find_map(|e| e.name.clone()) {
+        entries[0].name = Some(name);
+    }
+    entries
 }
 
 /// What had happened to a message by the time the phone sent it as history.

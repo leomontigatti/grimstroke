@@ -7,6 +7,7 @@ use crate::receive::{Contact, Entry, history};
 use rusqlite::{Connection, OptionalExtension as _, Result, Transaction, params};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::{HistorySyncKey, HookResult};
 
@@ -24,7 +25,7 @@ CREATE TABLE IF NOT EXISTS contact (
 );
 CREATE TABLE IF NOT EXISTS history (
     chat TEXT, sender TEXT, id TEXT,
-    notification BLOB NOT NULL,
+    notification BLOB, -- null once its messages are here
     PRIMARY KEY (chat, sender, id)
 );
 CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -72,10 +73,11 @@ impl Journal {
         tx.commit()
     }
 
-    /// Keeps a history notification until its messages are here.
+    /// Keeps a history notification until its messages are here. One already settled
+    /// stays settled: a replay announces it again.
     pub fn expect_history(&self, key: &HistorySyncKey, notification: &[u8]) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO history VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO history VALUES (?1, ?2, ?3, ?4)",
             params![key.chat, key.sender, key.id, notification],
         )?;
         Ok(())
@@ -83,7 +85,8 @@ impl Journal {
 
     fn expects_history(&self, key: &HistorySyncKey) -> Result<bool> {
         self.db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM history WHERE chat = ?1 AND sender = ?2 AND id = ?3)",
+            "SELECT EXISTS (SELECT 1 FROM history WHERE chat = ?1 AND sender = ?2 AND id = ?3
+                AND notification IS NOT NULL)",
             [&key.chat, &key.sender, &key.id],
             |r| r.get(0),
         )
@@ -91,7 +94,7 @@ impl Journal {
 
     fn settle_history(&self, key: &HistorySyncKey) -> Result<()> {
         self.db.execute(
-            "DELETE FROM history WHERE chat = ?1 AND sender = ?2 AND id = ?3",
+            "UPDATE history SET notification = NULL WHERE chat = ?1 AND sender = ?2 AND id = ?3",
             [&key.chat, &key.sender, &key.id],
         )?;
         Ok(())
@@ -100,7 +103,9 @@ impl Journal {
     /// The notifications whose messages never came: a crash cut them off.
     pub fn unfinished_history(&self) -> Result<Vec<(HistorySyncKey, Vec<u8>)>> {
         self.db
-            .prepare("SELECT chat, sender, id, notification FROM history")?
+            .prepare(
+                "SELECT chat, sender, id, notification FROM history WHERE notification IS NOT NULL",
+            )?
             .query_map([], |r| {
                 let [chat, sender, id]: [String; 3] = [r.get(0)?, r.get(1)?, r.get(2)?];
                 Ok((HistorySyncKey::new(chat, sender, id), r.get(3)?))
@@ -133,6 +138,8 @@ pub fn import_history(
     while let Some(conversation) = chats.next_conversation()? {
         let entries = history(&conversation);
         journal.lock().unwrap().record(entries)?;
+        // The lock is not fair: leave a new message time to take it.
+        std::thread::sleep(Duration::from_millis(1));
     }
     journal.lock().unwrap().settle_history(key)?;
     Ok(chats.skipped_conversations())
@@ -172,19 +179,23 @@ fn meet(tx: &Transaction, entry: &Entry) -> Result<(String, Vec<Item>)> {
         })?
         .collect::<Result<_>>()?;
     // A row with another lid is another person, who had this phone before.
-    let (same, former): (Vec<Row>, Vec<Row>) = known
+    let (mut same, mut former): (Vec<Row>, Vec<Row>) = known
         .into_iter()
         .partition(|(_, lid, ..)| lid.is_none() || contact.lid.is_none() || *lid == contact.lid);
 
-    let owned = entry.history && !former.is_empty();
+    // History can pair a contact with a phone that was theirs once. When either has
+    // another partner by now, the old pairing says nothing.
+    let mut phone = contact.phone.clone();
+    let has_another = |r: &Row| r.1.is_some() && r.2.is_some() && r.2 != phone;
+    if entry.history && phone.is_some() && (!former.is_empty() || same.iter().any(has_another)) {
+        phone = None;
+        former.clear();
+        same.retain(|(_, lid, ..)| *lid == contact.lid);
+    }
     let old = |pick: fn(&Row) -> &Option<String>| same.iter().find_map(|r| pick(r).clone());
     let merged = Contact {
         lid: contact.lid.clone().or_else(|| old(|r| &r.1)),
-        phone: newer(
-            contact.phone.clone().filter(|_| !owned),
-            old(|r| &r.2),
-            entry.history,
-        ),
+        phone: phone.or_else(|| old(|r| &r.2)),
     };
     let name = newer(entry.name.clone(), old(|r| &r.3), entry.history);
     let chat_id = merged.chat_id();
@@ -201,7 +212,7 @@ fn meet(tx: &Transaction, entry: &Entry) -> Result<(String, Vec<Item>)> {
         tx.execute("DELETE FROM contact WHERE chat_id = ?1", [id])?;
     }
     let mut chats = vec![];
-    for (id, _, _, name) in former.into_iter().filter(|_| !owned) {
+    for (id, _, _, name) in former {
         tx.execute("UPDATE contact SET phone = NULL WHERE chat_id = ?1", [&id])?;
         chats.push(Item::Chat {
             chat_id: id,
@@ -337,6 +348,25 @@ mod tests {
     }
 
     #[test]
+    fn history_does_not_merge_a_contact_into_their_former_phone() {
+        let mut j = journal();
+        j.record(vec![
+            entry(Some("1"), Some("5491187654321"), "A"),
+            entry(None, Some("5491112345678"), "B"),
+        ])
+        .unwrap();
+        let mut old = entry(Some("1"), Some("5491112345678"), "C");
+        old.history = true;
+        j.record(vec![old]).unwrap();
+        let got = items(&j);
+        // No new `chat` item: nothing was learnt, and nothing was replaced.
+        assert_eq!((got.len(), &got[4]["chat_id"]), (5, &json!("lid:1")));
+        j.record(vec![entry(None, Some("5491112345678"), "D")])
+            .unwrap();
+        assert_eq!(items(&j)[5]["chat_id"], "pn:5491112345678");
+    }
+
+    #[test]
     fn history_does_not_give_a_phone_back_to_its_former_owner() {
         let mut j = journal();
         let phone = Some("5491112345678");
@@ -360,6 +390,8 @@ mod tests {
             info.key = MessageField::some(key);
             info.message = MessageField::some(wa::Message::text(text.to_string()));
             info.message_timestamp = Some(at);
+            // The contact's name changed over time; ours is never theirs.
+            info.push_name = Some(if from_me { "Us" } else { text }.into());
             info.status = from_me.then_some(Status::READ);
             let mut entry = wa::HistorySyncMsg::default();
             entry.message = MessageField::some(info);
@@ -369,7 +401,8 @@ mod tests {
             let mut chat = wa::Conversation::default();
             chat.id = id.into();
             chat.messages = vec![
-                message("B", true, 20, "second"),
+                message("C", true, 30, "third"),
+                message("B", false, 20, "second"),
                 message("A", false, 10, "first"),
             ];
             chat
@@ -395,8 +428,11 @@ mod tests {
         assert_eq!(import_history(&journal, &key, &chunk()).unwrap(), 0);
         assert!(unfinished().is_empty());
         // Settled: a second copy of the same chunk adds nothing.
+        journal.lock().unwrap().expect_history(&key, b"n").unwrap();
         import_history(&journal, &key, &chunk()).unwrap();
         let j = journal.into_inner().unwrap();
+        // The contact's newest name in the chunk, announced once.
+        assert_eq!(items(&j)[0]["name"], "second");
         let got: Vec<_> = items(&j)
             .iter()
             .map(|i| (i["type"].clone(), i["text"].clone(), i["status"].clone()))
@@ -407,6 +443,7 @@ mod tests {
                 (json!("chat"), Value::Null, Value::Null),
                 (json!("message"), json!("first"), Value::Null),
                 (json!("message"), json!("second"), Value::Null),
+                (json!("message"), json!("third"), Value::Null),
                 (json!("receipt"), Value::Null, json!("read")),
             ]
         );
