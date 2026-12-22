@@ -72,15 +72,16 @@ automated replies (if any) ──► product ──► official channel ──�
 
 ## Status
 
-The prototype's one-shot CLI, on whatsapp-rust 0.9.0: it links, sends with a
+One-shot commands and a foreground `run`, on whatsapp-rust 0.9.0: it links, sends with a
 chosen message id, watches receipts and stops on enforcement signals. The test
 that matters passed on one send, on 2026-12-21: on a coexistence number, a
 grimstroke send produced an echo whose `wamid` carries our id
 ([the coexistence echo test](docs/references.md#the-coexistence-echo-test)).
 Receive
 mode writes the number's one-to-one chats to `journal.sqlite` whenever a command
-is connected; nothing hands them to a product yet. The rest of the
-[contract](docs/contract.md) comes next, with the daemon shape in
+is connected, and `run` hands them to the product it is paired with. The rest of
+the [contract](docs/contract.md) comes next (files, linking and sending from the
+product), with the daemon shape in
 [references](docs/references.md#the-shape-to-grow-into).
 
 ```sh
@@ -89,10 +90,12 @@ cargo run -- wamid wamid.HBgL...          # decode a Cloud API wamid, no network
 cargo run -- link                         # link as a device (QR); touches a real number
 cargo run -- link --receive               # the same, in receive mode
 cargo run -- send self "test"             # send to the "message yourself" chat
+cargo run -- pair https://inbox.example <code>   # pair with the product's inbox
+cargo run -- run                          # stay connected to WhatsApp and the product
 cargo run -- logout                       # unlink and delete the session
 ```
 
-`--dir <path>` sets where the session, the journal, `agent.log`, `agent.lock` and
+`--dir <path>` sets where the session, the journal, the pairing, `agent.log`, `agent.lock` and
 `stop.json` live (default: the current directory). Exit codes: 0 ok, 1 error, 2 usage,
 3 passkey required, 4 stop (an enforcement signal; `stop.json` written, later
 connects refused).

@@ -1,0 +1,572 @@
+//! The connection to the product (docs/contract.md). grimstroke opens it; the
+//! product only answers.
+
+use crate::contract::Status;
+use crate::journal::Journal;
+use crate::{error, info, warn};
+use futures_util::{SinkExt as _, StreamExt as _};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::Write as _;
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio_websockets::{ClientBuilder, Limits, Message, upgrade};
+use ureq::http::{HeaderValue, Uri, header};
+
+const PROTOCOL: &str = "grimstroke.v1";
+const MAX_FRAME: usize = 1024 * 1024;
+const PING: Duration = Duration::from_secs(30);
+const SILENCE: Duration = Duration::from_secs(90);
+const CONNECT: Duration = Duration::from_secs(30);
+const MAX_WAIT: Duration = Duration::from_secs(60);
+const REVOKED: u16 = 4003;
+
+// ---------- pairing ----------
+
+/// The inbox this computer is paired with.
+#[derive(Serialize, Deserialize)]
+pub struct Inbox {
+    pub url: String,
+    token: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PairError {
+    /// Not an address grimstroke may talk to.
+    Address,
+    /// The code is wrong, used or expired.
+    Refused,
+    /// The product answered something the contract does not have.
+    Answer,
+    Unreachable,
+}
+
+impl Inbox {
+    pub fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replaces the file whole: a crash leaves the old one or the new one.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let new = path.with_extension("new");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&new)?;
+        file.write_all(&serde_json::to_vec(self)?)?;
+        file.sync_all()?;
+        std::fs::rename(new, path)
+    }
+}
+
+/// Trades a one-time code for a token. Blocks.
+pub fn pair(address: &str, code: &str) -> Result<Inbox, PairError> {
+    let (address, origin) = endpoint(address).ok_or(PairError::Address)?;
+    // Deprecated only for lacking post-quantum key exchange. whatsapp-rust is on
+    // `ring` too, and a second provider would need more build tools on Windows.
+    #[allow(deprecated)]
+    let crypto = Arc::new(rustls::crypto::ring::default_provider());
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(crypto)
+                    .build(),
+            )
+            // A redirect could carry the code somewhere else.
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(CONNECT))
+            .build(),
+    );
+    let mut answer = agent
+        .post(format!("{address}/pair"))
+        .content_type("application/json")
+        .send(json!({"contract": 1, "code": code}).to_string())
+        .map_err(|_| PairError::Unreachable)?;
+    match answer.status().as_u16() {
+        200 => {}
+        403 => return Err(PairError::Refused),
+        _ => return Err(PairError::Answer),
+    }
+    let body = answer
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec();
+    let inbox: Inbox = body
+        .ok()
+        .and_then(|body| serde_json::from_slice(&body).ok())
+        .ok_or(PairError::Answer)?;
+    match endpoint(&inbox.url) {
+        Some((url, its_origin)) if its_origin == origin && bearer(&inbox.token).is_some() => {
+            Ok(Inbox { url, ..inbox })
+        }
+        _ => Err(PairError::Answer),
+    }
+}
+
+/// The scheme, host and port that decide who gets the token.
+type Origin = (bool, String, u16);
+
+/// An address without its trailing slash, and its origin. HTTPS only, or plain
+/// HTTP to this same computer.
+fn endpoint(address: &str) -> Option<(String, Origin)> {
+    let uri: Uri = address.trim().parse().ok()?;
+    let host = uri.host()?.to_ascii_lowercase();
+    let bare = host.trim_matches(['[', ']']);
+    let loopback = bare == "localhost"
+        || bare
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    let tls = match uri.scheme_str()? {
+        "https" => true,
+        "http" if loopback => false,
+        _ => return None,
+    };
+    if uri.query().is_some() || uri.authority()?.as_str().contains('@') {
+        return None;
+    }
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+    // Rebuilt, so the scheme is in lowercase however it was typed.
+    let (scheme, at, path) = (uri.scheme_str()?, uri.authority()?, uri.path());
+    let address = format!("{scheme}://{at}{}", path.trim_end_matches('/'));
+    Some((address, (tls, host, port)))
+}
+
+fn bearer(token: &str) -> Option<HeaderValue> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+    value.set_sensitive(true);
+    (!token.is_empty()).then_some(value)
+}
+
+// ---------- the connection ----------
+
+enum End {
+    Revoked,
+    /// Why, with nothing in it that names the product.
+    Lost(String),
+}
+
+/// Keeps the product connected, for as long as it takes. Returns once the token is
+/// revoked: the computer has to be paired again.
+pub async fn serve(
+    inbox: &Inbox,
+    mut status: watch::Receiver<Status>,
+    journal: Option<Arc<Mutex<Journal>>>,
+) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        // Whether the product said anything: a connection it only opens and closes
+        // does not count as one that works.
+        let mut heard = false;
+        match session(inbox, &mut status, journal.as_deref(), &mut heard).await {
+            End::Revoked => return error("the product revoked this pairing", json!({})),
+            End::Lost(why) => warn("product connection lost", json!({"why": why})),
+        }
+        if heard {
+            wait = Duration::from_secs(1);
+        }
+        sleep(wait).await;
+        wait = (wait * 2).min(MAX_WAIT);
+    }
+}
+
+async fn session(
+    inbox: &Inbox,
+    status: &mut watch::Receiver<Status>,
+    journal: Option<&Mutex<Journal>>,
+    heard: &mut bool,
+) -> End {
+    let mut socket = match timeout(CONNECT, connect(inbox)).await {
+        Ok(Ok(socket)) => socket,
+        Ok(Err(end)) => return end,
+        Err(_) => return End::Lost("timeout".into()),
+    };
+    info("product connected", json!({}));
+    let added = journal.map_or_else(Arc::<Notify>::default, |j| j.lock().unwrap().added.clone());
+    let mut ping = tokio::time::interval_at(Instant::now() + PING, PING);
+    let mut heard_at = Instant::now();
+    let mut unanswered: Option<i64> = None;
+    status.mark_changed();
+    loop {
+        // `status` goes first on every connection, so nothing else waits on it.
+        let told = status.has_changed().is_ok_and(|changed| !changed);
+        if told && unanswered.is_none() {
+            match journal.map(|j| j.lock().unwrap().batch()) {
+                Some(Err(e)) => return journal_failed(&e),
+                Some(Ok(Some(batch))) => {
+                    let items = batch.items.join(",");
+                    let frame = format!(
+                        r#"{{"type":"handover","seq":{},"items":[{items}]}}"#,
+                        batch.seq
+                    );
+                    if let Err(end) = send(&mut socket, frame).await {
+                        return end;
+                    }
+                    unanswered = Some(batch.seq);
+                }
+                Some(Ok(None)) | None => {}
+            }
+        }
+        let frame = tokio::select! {
+            Ok(()) = status.changed() => {
+                let status = status.borrow_and_update().clone();
+                serde_json::to_string(&status).expect("a status is plain data")
+            }
+            _ = ping.tick() => "ping".into(),
+            _ = added.notified(), if unanswered.is_none() => continue,
+            _ = sleep_until(heard_at + SILENCE) => return End::Lost("silent".into()),
+            message = socket.next() => {
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(e)) => return lost(&e),
+                    None => return End::Lost("closed".into()),
+                };
+                if let Some((code, _)) = message.as_close() {
+                    return match u16::from(code) {
+                        REVOKED => End::Revoked,
+                        code => End::Lost(format!("close {code}")),
+                    };
+                }
+                heard_at = Instant::now();
+                *heard = true;
+                if let (Some(seq), Some(journal)) = (acknowledged(&message), journal)
+                    && unanswered == Some(seq)
+                {
+                    if let Err(e) = journal.lock().unwrap().taken(seq) {
+                        return journal_failed(&e);
+                    }
+                    unanswered = None;
+                }
+                continue;
+            }
+        };
+        if let Err(end) = send(&mut socket, frame).await {
+            return end;
+        }
+    }
+}
+
+type Socket =
+    tokio_websockets::WebSocketStream<tokio_websockets::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect(inbox: &Inbox) -> Result<Socket, End> {
+    let bearer = bearer(&inbox.token).ok_or_else(|| End::Lost("token".into()))?;
+    // http(s) to ws(s).
+    let url = format!("ws{}/connect", inbox.url.trim_start_matches("http"));
+    let builder = ClientBuilder::new()
+        .uri(&url)
+        .map_err(|_| End::Lost("url".into()))?
+        .limits(Limits::default().max_payload_len(Some(MAX_FRAME)))
+        .add_header(header::AUTHORIZATION, bearer)
+        .and_then(|b| {
+            b.add_header(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static(PROTOCOL),
+            )
+        })
+        .map_err(|e| lost(&e))?;
+    let (socket, answer) = builder.connect().await.map_err(|e| lost(&e))?;
+    let spoken = answer.headers().get(header::SEC_WEBSOCKET_PROTOCOL);
+    if spoken.is_none_or(|protocol| protocol != PROTOCOL) {
+        return Err(End::Lost("protocol".into()));
+    }
+    Ok(socket)
+}
+
+async fn send(socket: &mut Socket, frame: String) -> Result<(), End> {
+    // A peer that stops reading must not hold this up for ever.
+    match timeout(SILENCE, socket.send(Message::text(frame))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(lost(&e)),
+        Err(_) => Err(End::Lost("silent".into())),
+    }
+}
+
+/// The `seq` of a `handover_ack`. Any other frame is ignored.
+fn acknowledged(message: &Message) -> Option<i64> {
+    let frame: Value = serde_json::from_str(message.as_text()?).ok()?;
+    (frame["type"] == "handover_ack")
+        .then(|| frame["seq"].as_i64())
+        .flatten()
+}
+
+fn journal_failed(e: &rusqlite::Error) -> End {
+    End::Lost(format!("journal {:?}", e.sqlite_error_code()))
+}
+
+/// The library's messages can name the host: keep the kind.
+fn lost(e: &tokio_websockets::Error) -> End {
+    use tokio_websockets::Error;
+    End::Lost(match e {
+        Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(401)) => return End::Revoked,
+        Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(code)) => format!("http {code}"),
+        Error::Io(e) => format!("{:?}", e.kind()),
+        Error::CannotResolveHost => "dns".into(),
+        Error::Rustls(_) => "tls".into(),
+        Error::PayloadTooLong { .. } => "frame too long".into(),
+        _ => "websocket".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{Item, ReceiptStatus, WhatsApp};
+    use crate::receive::{Contact, Entry};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_websockets::{CloseCode, ServerBuilder, WebSocketStream};
+
+    /// A product on this computer: the test plays its side by hand.
+    struct Product(TcpListener);
+
+    impl Product {
+        async fn new() -> (Self, Inbox) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/agents/a1", listener.local_addr().unwrap());
+            let token = "made-up-token".into();
+            (Self(listener), Inbox { url, token })
+        }
+
+        /// Answers one plain HTTP request and returns it.
+        async fn answer(&self, response: String) -> String {
+            let (mut stream, _) = self.0.accept().await.unwrap();
+            let mut request = vec![];
+            // A POST's body can come after its headers.
+            while !request.ends_with(b"}")
+                && (request.starts_with(b"POST") || !request.ends_with(b"\r\n\r\n"))
+            {
+                let mut buffer = [0; 1024];
+                let n = stream.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..n]);
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        }
+
+        async fn accept(&self) -> WebSocketStream<TcpStream> {
+            let (stream, _) = self.0.accept().await.unwrap();
+            let (request, socket) = ServerBuilder::new()
+                .add_header(
+                    header::SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_static(PROTOCOL),
+                )
+                .unwrap()
+                .accept(stream)
+                .await
+                .unwrap();
+            assert_eq!(request.uri().path(), "/agents/a1/connect");
+            assert_eq!(request.headers()["authorization"], "Bearer made-up-token");
+            assert_eq!(request.headers()["sec-websocket-protocol"], PROTOCOL);
+            socket
+        }
+    }
+
+    fn http(status: &str, body: &str) -> String {
+        let length = body.len();
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nLocation: /elsewhere\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+        )
+    }
+
+    async fn frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
+        let message = timeout(Duration::from_secs(10), socket.next()).await;
+        let message = message.expect("a frame in time").unwrap().unwrap();
+        serde_json::from_str(message.as_text().unwrap()).unwrap()
+    }
+
+    async fn acknowledge(socket: &mut WebSocketStream<TcpStream>, seq: &Value) {
+        let ack = json!({"type": "handover_ack", "seq": seq}).to_string();
+        socket.send(Message::text(ack)).await.unwrap();
+    }
+
+    fn receipt(id: &str) -> Entry {
+        Entry {
+            contact: Contact {
+                lid: Some("1".into()),
+                phone: None,
+            },
+            name: None,
+            item: Item::Receipt {
+                chat_id: String::new(),
+                message_ids: vec![id.into()],
+                status: ReceiptStatus::Read,
+                at: 1,
+            },
+            history: false,
+            source: None,
+        }
+    }
+
+    fn journal() -> Arc<Mutex<Journal>> {
+        Arc::new(Mutex::new(Journal::open(Path::new(":memory:")).unwrap()))
+    }
+
+    async fn pair_with(
+        product: &Product,
+        address: &str,
+        answer: String,
+    ) -> Result<Inbox, PairError> {
+        let address = address.to_string();
+        let pairing = tokio::task::spawn_blocking(move || pair(&address, "K7QM-2XWD"));
+        let request = product.answer(answer).await;
+        assert!(request.starts_with("POST /pair "), "{request}");
+        assert!(request.ends_with(r#"{"code":"K7QM-2XWD","contract":1}"#));
+        pairing.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_code_is_traded_for_the_inbox_and_its_token() {
+        let (product, inbox) = Product::new().await;
+        let address = inbox.url.replace("/agents/a1", "/");
+        let body = json!({"url": inbox.url, "token": "t"}).to_string();
+        let paired = pair_with(&product, &address, http("200 OK", &body)).await;
+        let paired = paired.ok().unwrap();
+        assert_eq!((paired.url, paired.token), (inbox.url, "t".into()));
+
+        // The token goes to the address the person typed, and nowhere else.
+        let elsewhere = r#"{"url": "https://other.example/a1", "token": "t"}"#;
+        for (answer, error) in [
+            (http("403 Forbidden", ""), PairError::Refused),
+            (http("307 Temporary Redirect", ""), PairError::Answer),
+            (http("200 OK", elsewhere), PairError::Answer),
+        ] {
+            let refused = pair_with(&product, &address, answer).await;
+            assert_eq!(refused.err(), Some(error));
+        }
+    }
+
+    #[test]
+    fn plain_http_only_reaches_this_computer() {
+        for (good, address) in [
+            ("HTTPS://inbox.example/x/", "https://inbox.example/x"),
+            ("http://localhost:80", "http://localhost:80"),
+            ("http://[::1]:1/", "http://[::1]:1"),
+        ] {
+            assert_eq!(endpoint(good).unwrap().0, address);
+        }
+        for bad in [
+            "http://inbox.example",
+            "inbox.example",
+            "ftp://inbox.example",
+            "https://user@inbox.example",
+            "https://inbox.example/?a=1",
+            "http://127.0.0.1.example",
+        ] {
+            assert!(endpoint(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_not_acknowledged_comes_again_and_what_is_does_not() {
+        let (product, inbox) = Product::new().await;
+        let journal = journal();
+        let (_status, statuses) = watch::channel(Status::default());
+        journal.lock().unwrap().record(vec![receipt("A")]).unwrap();
+        let serving = serve(&inbox, statuses, Some(journal.clone()));
+        let test = async {
+            let mut socket = product.accept().await;
+            assert_eq!(frame(&mut socket).await["type"], "status");
+            let first = frame(&mut socket).await;
+            assert_eq!(first["items"][1]["message_ids"], json!(["A"]));
+            // The connection drops before the acknowledgement.
+            drop(socket);
+
+            let mut socket = product.accept().await;
+            assert_eq!(frame(&mut socket).await["type"], "status");
+            let again = frame(&mut socket).await;
+            assert_eq!(again["items"], first["items"]);
+            // New items wait for the batch before them, and for its own `seq`.
+            journal.lock().unwrap().record(vec![receipt("B")]).unwrap();
+            acknowledge(&mut socket, &json!(999)).await;
+            acknowledge(&mut socket, &again["seq"]).await;
+            let next = frame(&mut socket).await;
+            assert_eq!(next["items"].as_array().unwrap().len(), 1);
+            assert_eq!(next["items"][0]["message_ids"], json!(["B"]));
+            acknowledge(&mut socket, &next["seq"]).await;
+
+            // One that comes while nothing waits is handed over at once.
+            while journal.lock().unwrap().waiting().unwrap() > 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            journal.lock().unwrap().record(vec![receipt("C")]).unwrap();
+            let last = frame(&mut socket).await;
+            assert_eq!(last["items"][0]["message_ids"], json!(["C"]));
+        };
+        tokio::select! {
+            _ = serving => panic!("the pairing was not revoked"),
+            _ = test => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_of_state_is_told() {
+        let (product, inbox) = Product::new().await;
+        let (status, statuses) = watch::channel(Status::default());
+        let test = async {
+            let mut socket = product.accept().await;
+            assert_eq!(
+                frame(&mut socket).await,
+                json!({
+                    "type": "status", "whatsapp": "unlinked", "reason": null, "link_id": null,
+                    "receive": null, "phone": null, "qr": null, "history_progress": null,
+                    "agent_version": env!("CARGO_PKG_VERSION")
+                })
+            );
+            status.send_modify(|s| s.whatsapp = WhatsApp::Connected);
+            assert_eq!(frame(&mut socket).await["whatsapp"], "connected");
+        };
+        tokio::select! {
+            _ = serve(&inbox, statuses, None) => panic!("the pairing was not revoked"),
+            _ = test => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_ends_it() {
+        let (product, inbox) = Product::new().await;
+        let (_status, statuses) = watch::channel(Status::default());
+        let refuse = product.answer(http("401 Unauthorized", ""));
+        tokio::join!(serve(&inbox, statuses.clone(), None), refuse);
+
+        let close = async {
+            let mut socket = product.accept().await;
+            let code = CloseCode::try_from(REVOKED).unwrap();
+            let _ = socket.send(Message::close(Some(code), "")).await;
+        };
+        tokio::join!(serve(&inbox, statuses, None), close);
+    }
+
+    #[tokio::test]
+    async fn a_silent_product_is_pinged_then_left() {
+        let (product, inbox) = Product::new().await;
+        let (_status, statuses) = watch::channel(Status::default());
+        let test = async {
+            let mut socket = product.accept().await;
+            assert_eq!(frame(&mut socket).await["type"], "status");
+            tokio::time::pause();
+            let started = Instant::now();
+            let mut pings = 0;
+            while let Some(Ok(message)) = socket.next().await {
+                pings += usize::from(message.as_text() == Some("ping"));
+            }
+            assert!(pings >= 2, "{pings}");
+            assert!(started.elapsed() >= SILENCE);
+        };
+        tokio::select! {
+            _ = serve(&inbox, statuses, None) => panic!("the pairing was not revoked"),
+            _ = test => {}
+        }
+    }
+}

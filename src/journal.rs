@@ -6,8 +6,9 @@ use crate::contract::Item;
 use crate::receive::{Contact, Entry, history};
 use rusqlite::{Connection, OptionalExtension as _, Result, Transaction, params};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::{HistorySyncKey, HookResult};
 
@@ -16,6 +17,10 @@ CREATE TABLE IF NOT EXISTS item (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     json TEXT NOT NULL,
     source BLOB
+);
+CREATE TABLE IF NOT EXISTS media (
+    media_id TEXT PRIMARY KEY,
+    source BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS contact (
     chat_id TEXT PRIMARY KEY,
@@ -31,8 +36,22 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
+/// Items per `handover` frame; docs/contract.md § Handover.
+const BATCH_ITEMS: i64 = 100;
+/// Leaves room in the 1 MiB frame for what is around the items.
+const BATCH_BYTES: usize = 1_000_000;
+
 pub struct Journal {
     db: Connection,
+    /// Told when there is something new to hand over.
+    pub added: Arc<Notify>,
+}
+
+/// The oldest items, as the JSON the product gets.
+#[derive(Debug, PartialEq)]
+pub struct Batch {
+    pub seq: i64,
+    pub items: Vec<String>,
 }
 
 impl Journal {
@@ -43,7 +62,10 @@ impl Journal {
     fn with(db: Connection) -> Result<Self> {
         db.pragma_update(None, "synchronous", "FULL")?;
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            added: Arc::default(),
+        })
     }
 
     pub fn receive(&self) -> Result<bool> {
@@ -70,6 +92,43 @@ impl Journal {
     pub fn record(&mut self, entries: Vec<Entry>) -> Result<()> {
         let tx = self.db.transaction()?;
         write(&tx, entries)?;
+        tx.commit()?;
+        self.added.notify_one();
+        Ok(())
+    }
+
+    /// What to hand over next, or nothing. Its `seq` is its last item's.
+    pub fn batch(&self) -> Result<Option<Batch>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT seq, json FROM item ORDER BY seq LIMIT ?1")?;
+        let mut rows = query.query([BATCH_ITEMS])?;
+        let mut batch: Option<Batch> = None;
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let (seq, json): (i64, String) = (row.get(0)?, row.get(1)?);
+            bytes += json.len() + 1;
+            let batch = batch.get_or_insert(Batch { seq, items: vec![] });
+            if !batch.items.is_empty() && bytes > BATCH_BYTES {
+                break;
+            }
+            batch.seq = seq;
+            batch.items.push(json);
+        }
+        Ok(batch)
+    }
+
+    /// The product has everything up to `seq`. What it takes to fetch a file stays
+    /// until the product has the file as well.
+    pub fn taken(&mut self, seq: i64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO media
+             SELECT json_extract(json, '$.media.media_id'), source FROM item
+             WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq",
+            [seq],
+        )?;
+        tx.execute("DELETE FROM item WHERE seq <= ?1", [seq])?;
         tx.commit()
     }
 
@@ -345,6 +404,72 @@ mod tests {
             (&json!("lid:2"), &json!("5491112345678"), &json!([]))
         );
         assert_eq!(got.last().unwrap()["chat_id"], "lid:1");
+    }
+
+    #[test]
+    fn a_batch_holds_100_items_and_leaves_once_taken() {
+        let mut j = journal();
+        let ids: Vec<_> = (0..150).map(|i| i.to_string()).collect();
+        let all = ids.iter().map(|id| entry(Some("1"), None, id));
+        j.record(all.collect()).unwrap();
+        let first = j.batch().unwrap().unwrap();
+        assert_eq!(first.items.len(), 100);
+        // Until taken, the same batch comes again.
+        assert_eq!(j.batch().unwrap().unwrap(), first);
+        j.taken(first.seq).unwrap();
+        let second = j.batch().unwrap().unwrap();
+        // 150 messages and their chat.
+        assert_eq!(second.items.len(), 51);
+        assert!(second.items[0].contains("\"99\""));
+        j.taken(second.seq).unwrap();
+        assert_eq!(j.batch().unwrap(), None);
+    }
+
+    #[test]
+    fn a_batch_of_the_longest_texts_fits_a_frame() {
+        let mut j = journal();
+        let long = |id: &str| {
+            let mut entry = entry(Some("1"), None, id);
+            let Item::Message { content, .. } = &mut entry.item else {
+                unreachable!()
+            };
+            // The costliest character: six bytes once escaped.
+            *content = Content::Text {
+                text: "\u{1}".repeat(crate::contract::MAX_TEXT_CHARS),
+                truncated: true,
+            };
+            entry
+        };
+        j.record(vec![long("A"), long("B"), long("C")]).unwrap();
+        let batch = j.batch().unwrap().unwrap();
+        assert_eq!(batch.items.len(), 3); // the chat and two texts
+        assert!(batch.items.join(",").len() < 1024 * 1024 - 1024);
+    }
+
+    #[test]
+    fn a_file_can_still_be_fetched_after_its_message_is_taken() {
+        let mut j = journal();
+        let mut photo = entry(Some("1"), None, "A");
+        photo.source = Some(b"where".to_vec());
+        let Item::Message { content, .. } = &mut photo.item else {
+            unreachable!()
+        };
+        *content = Content::Image {
+            media: crate::contract::Media {
+                media_id: "9f86".into(),
+                mime: "image/jpeg".into(),
+                size: 1,
+            },
+            text: None,
+            truncated: false,
+        };
+        j.record(vec![photo]).unwrap();
+        let seq = j.batch().unwrap().unwrap().seq;
+        j.taken(seq).unwrap();
+        let kept: (String, Vec<u8>) =
+            j.db.query_row("SELECT * FROM media", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+        assert_eq!(kept, ("9f86".into(), b"where".to_vec()));
     }
 
     #[test]

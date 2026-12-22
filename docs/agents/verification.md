@@ -13,8 +13,9 @@ the owner.
 2. `cargo run --locked -- --dir "$dir" <command>`, or build once
    (`cargo build --locked`) and run `target/debug/grimstroke --dir "$dir" ...`.
 
-`status` and `wamid` never touch the network. `link`, `send` and `logout` do,
-as the business's linked device: run them only when the user asked for that run
+`status` and `wamid` never touch the network, and `pair` only reaches the
+product. `link`, `send`, `logout` and, once linked, `run` reach WhatsApp as the
+business's linked device: run them only when the user asked for that run
 in so many words and named the number (AGENTS.md). The `self` target sends to
 the "message yourself" chat, the least visible send there is.
 
@@ -83,6 +84,16 @@ Offline, `status` shows `"receive"` and `"to_hand_over"`, the count waiting in
 `journal.sqlite`. The rest is the owner's run: after `link --receive`, a message
 to the number raises the count on the next connected command, and a group message
 does not. The journal holds customers' messages: never quote or commit it.
+
+### The product connection
+
+Paths: `src/product.rs`, `src/main.rs` (`cmd_pair`, `cmd_run`).
+
+The tests play the product on a loopback port: pairing, `status`, the handover
+and what comes again after a drop. By hand, `pair http://127.0.0.1:<port> <code>`
+against a fake that answers `/pair` writes `product.json`, exit 0, and `run` in a
+directory with no session then connects to that `url` and touches no WhatsApp.
+With a session, `run` connects to WhatsApp: the owner's run.
 
 ### Link, send and stop
 

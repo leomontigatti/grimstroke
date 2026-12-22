@@ -107,7 +107,7 @@ impl Entry {
             contact: origin.contact.clone(),
             name: name
                 .filter(|n| !origin.from_me && !n.is_empty())
-                .map(Into::into),
+                .map(bounded),
             item,
             history: origin.history,
             source: has_file.then(|| message.encode_to_vec()),
@@ -270,7 +270,7 @@ fn outcome(origin: &Origin, info: &wa::WebMessageInfo) -> Vec<Item> {
             // Here the key is the reaction's own, so its side reacted.
             by_me: reaction.key.as_option()?.from_me.unwrap_or(false),
             at: reaction.sender_timestamp_ms.unwrap_or(origin.at),
-            emoji: Some(reaction.text.clone().filter(|t| !t.is_empty())?),
+            emoji: Some(emoji(reaction.text.as_deref())?),
         })
     });
     receipt.into_iter().chain(reactions).collect()
@@ -290,7 +290,7 @@ pub fn item(origin: &Origin, message: &wa::Message) -> Option<Item> {
             message: origin.target(from_me, key.id.as_deref()?),
             by_me: origin.from_me,
             at: reaction.sender_timestamp_ms.unwrap_or(origin.at),
-            emoji: reaction.text.clone().filter(|t| !t.is_empty()),
+            emoji: emoji(reaction.text.as_deref()),
         });
     }
     if let Some(protocol) = base.protocol_message.as_option() {
@@ -436,13 +436,7 @@ fn media(sha256: &Option<Vec<u8>>, mime: &Option<String>, size: Option<u64>) -> 
     let sha256 = sha256.as_deref().filter(|h| h.len() == 32)?;
     Some(Media {
         media_id: sha256.iter().map(|b| format!("{b:02x}")).collect(),
-        // The sender writes this: bound it, so no item outgrows a frame.
-        mime: mime
-            .as_deref()
-            .unwrap_or("application/octet-stream")
-            .chars()
-            .take(255)
-            .collect(),
+        mime: bounded(mime.as_deref().unwrap_or("application/octet-stream")),
         size: size.unwrap_or(0),
     })
 }
@@ -486,6 +480,16 @@ pub fn receipt(
         status,
         at,
     })
+}
+
+/// None when the reaction was taken back.
+fn emoji(text: Option<&str>) -> Option<String> {
+    text.filter(|t| !t.is_empty()).map(bounded)
+}
+
+/// The sender writes these fields freely: bounded, no item outgrows a frame.
+fn bounded(s: &str) -> String {
+    s.chars().take(255).collect()
 }
 
 #[cfg(test)]

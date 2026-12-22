@@ -46,6 +46,14 @@ pub fn typing_duration(text: &str, r: f64) -> Duration {
 
 // ---------- stop-on-error codes ----------
 
+/// The signal a stop marker records.
+pub fn stop_reason(marker: &str) -> String {
+    let reason = serde_json::from_str::<serde_json::Value>(marker)
+        .ok()
+        .and_then(|m| Some(m["reason"].as_str()?.to_string()));
+    reason.unwrap_or_else(|| "unknown".into())
+}
+
 /// Nack codes after which the agent stops using the number.
 /// 463: missing tctoken / possible reachout timelock. 475: NewChatMessagesCapped.
 pub fn is_stop_code(code: &str) -> bool {

@@ -42,6 +42,13 @@ What `receive` has read and the product has not yet taken, kept on the office
 computer.
 _Avoid_: inbox, queue, cache
 
+## With the product
+
+**`pair`**
+Tying this computer to one inbox of the product, with a one-time code. It is not
+the `link`, which ties it to the WhatsApp number.
+_Avoid_: link, connect, register
+
 ## Around grimstroke
 
 **Send agent** _(spoken term)_

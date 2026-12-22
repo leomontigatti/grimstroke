@@ -1,8 +1,8 @@
 # The contract between a product and grimstroke
 
 Version 1. Why it exists:
-[ADR-0003](adr/0003-receive-mode-one-reader-at-a-time.md). Not built yet: this
-is what both sides build to.
+[ADR-0003](adr/0003-receive-mode-one-reader-at-a-time.md). Built so far: pairing,
+the connection, `status` and the handover. The rest is what both sides build to.
 
 grimstroke opens every connection; the product only answers. There are three
 endpoints, all HTTPS (plain HTTP only to a loopback address, for tests):
