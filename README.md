@@ -126,10 +126,15 @@ computer with Smart App Control on refuses it.
 5. `& $g --dir $d autostart on` starts it at each sign-in, and `& $g --dir $d start`
    starts it now. The number is then linked from the product, by scanning its QR.
 
-`agent.log` in the second folder tells how it goes. To stop it, run
-`taskkill /IM grimstroke.exe /F`: what is on disk survives it. To update, stop it,
-replace the file and `start` it. To remove it, unlink from the product, stop it, run
-`autostart off` and delete both folders.
+`agent.log` in the second folder tells how it goes. If it does not start at sign-in,
+look whether Task Manager's list of startup apps has it disabled.
+
+Later, set both variables of step 3 again in the new window, then:
+
+- **To end it**: `taskkill /IM grimstroke.exe /F`. What is on disk survives that.
+- **To update it**: end it, replace `grimstroke.exe`, and run `& $g --dir $d start`.
+- **To remove it**: unlink the number from the product and wait until it says so, run
+  `& $g --dir $d autostart off`, end it, and delete both folders.
 
 ## Decisions
 

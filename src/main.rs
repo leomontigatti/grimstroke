@@ -1835,7 +1835,8 @@ fn main() {
     if args.is_empty() {
         usage_exit();
     }
-    // Not `canonicalize`: on Windows it gives a form not every program takes.
+    // Not `canonicalize`: on Windows it puts `\\?\` in front, which the sign-in line
+    // and other programs may not take.
     let d = std::path::absolute(&d).unwrap_or(d);
     DIR.set(d).ok();
     let mut oo = OpenOptions::new();
@@ -1846,6 +1847,13 @@ fn main() {
     LOGFILE.set(Mutex::new(lf)).ok();
     log::set_logger(&LibLogger).ok();
     log::set_max_level(log::LevelFilter::Warn);
+    // In the background nothing else would show it. Its text can hold anything.
+    std::panic::set_hook(Box::new(|panic| {
+        error(
+            "panic",
+            json!({"at": panic.location().map(|l| l.to_string())}),
+        );
+    }));
 
     let cmd = args.remove(0);
     match cmd.as_str() {
@@ -1853,11 +1861,15 @@ fn main() {
             cmd_wamid(&args);
             std::process::exit(EXIT.load(Ordering::SeqCst));
         }
+        // Nobody would hear a background `run` say so.
+        "start" | "autostart" if !dir().is_dir() => {
+            fatal("the directory of --dir is not there", json!({}))
+        }
         "start" if args.is_empty() => {
             // `run` takes the lock itself.
-            background::start(dir())
+            let pid = background::start(dir())
                 .unwrap_or_else(|e| fatal("start", json!({"err": format!("{:?}", e.kind())})));
-            return info("started; agent.log tells how it goes", json!({}));
+            return info("started; agent.log tells how it goes", json!({"pid": pid}));
         }
         "autostart" => {
             let on = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -1865,7 +1877,7 @@ fn main() {
                 ["off"] => false,
                 _ => usage_exit(),
             };
-            background::at_sign_in(dir(), on)
+            background::set_autostart(dir(), on)
                 .unwrap_or_else(|e| fatal("autostart not changed", json!({"why": e})));
             return info("autostart", json!({"on": on}));
         }

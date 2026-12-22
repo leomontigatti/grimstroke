@@ -1,0 +1,4 @@
+# Windows does not come with the Visual C++ runtime, and installing it needs an
+# administrator, so the program carries its own.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

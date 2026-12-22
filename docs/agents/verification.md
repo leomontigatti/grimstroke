@@ -14,8 +14,8 @@ the owner.
    (`cargo build --locked`) and run `target/debug/grimstroke --dir "$dir" ...`.
 
 `status` and `wamid` never touch the network, and `pair` only reaches the
-product. `link`, `send`, `logout` and, once linked, `run` reach WhatsApp as the
-business's linked device: run them only when the user asked for that run
+product. `link`, `send`, `logout` and, once linked, `run`, `start` and `autostart on`
+(at the next sign-in) reach WhatsApp as the business's linked device: run them only when the user asked for that run
 in so many words and named the number (AGENTS.md). The `self` target sends to
 the "message yourself" chat, the least visible send there is.
 
@@ -129,8 +129,9 @@ in no log.
 
 Paths: `src/background.rs`, `tests/background.rs`, `src/main.rs` (`main`).
 
-`--dir <empty directory> start` returns at once, exit 0, and its `agent.log` soon says
-`not paired`. CI's Windows job also sets, reads and deletes a sign-in value of its own.
+The tests start the real binary in a directory that is paired and not linked, and end it.
+On Windows they also set, read and delete a sign-in value of their own, and look that
+the program needs no Visual C++ runtime.
 By hand on Windows: after `autostart on`, sign out and in; Task Manager shows
 grimstroke, no window stays open, and `status` says another process holds the session.
 
