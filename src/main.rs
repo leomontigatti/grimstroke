@@ -34,6 +34,7 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::passkey::{AssertionRequest, CallbackAuthenticator, PasskeyError};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::{ConnectFailureReason, InboundMessage};
+use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::{
     HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, HookResult,
     InboundDurabilityHook,
@@ -171,6 +172,9 @@ fn write_marker(dir: &Path, body: &str) {
 }
 
 // ---------- shared agent state + event handler ----------
+
+/// What the phone lists this as, under Linked devices.
+const DEVICE_NAME: &str = "grimstroke";
 
 #[derive(Default)]
 struct State {
@@ -923,11 +927,12 @@ async fn build(
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
     make_private();
-    // Anti-ban: library default DeviceProps (os "rust", platform UNKNOWN),
-    // i.e. no with_device_props. Never announce "available" (default policy is
+    // Anti-ban: of the library's DeviceProps only the name changes, to what this is
+    // (platform UNKNOWN stays). It counts at linking alone. Never announce "available" (default policy is
     // Automatic = available on connect). With receive off, don't process history.
     let mut b = Bot::builder()
         .with_backend(store)
+        .with_device_props(DevicePropsOverride::new().with_os(DEVICE_NAME))
         .with_presence_policy(PresencePolicy::Manual)
         .with_http_client(http_client())
         .with_event_handler(Handler(agent.clone()))
@@ -1857,7 +1862,7 @@ async fn cmd_status() {
     let pn = client.pn();
     info(
         "status",
-        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired, "device_props_os": "rust (library default)"}),
+        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired, "device_props_os": DEVICE_NAME}),
     );
     drop(bot);
 }
