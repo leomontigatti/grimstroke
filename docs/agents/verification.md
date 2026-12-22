@@ -74,6 +74,16 @@ Paths: `src/main.rs` (`cmd_status`, the stop marker, the lock).
 `stop.json` present, `send` refuses before connecting, exit 1. A second run on
 the same directory while one holds the lock refuses.
 
+### Receive mode
+
+Paths: `src/receive.rs`, `src/journal.rs`, `src/main.rs` (`Receiver`,
+`finish_history`).
+
+Offline, `status` shows `"receive"` and `"to_hand_over"`, the count waiting in
+`journal.sqlite`. The rest is the owner's run: after `link --receive`, a message
+to the number raises the count on the next connected command, and a group message
+does not. The journal holds customers' messages: never quote or commit it.
+
 ### Link, send and stop
 
 Paths: `src/main.rs` (`cmd_link`, `cmd_send`, `handle_event`), `src/logic.rs`

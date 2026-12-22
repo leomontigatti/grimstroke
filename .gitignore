@@ -9,3 +9,5 @@ link-qr.png
 .env*
 .claude/settings.local.json
 .claude/worktrees/
+# Customers' messages waiting for the product.
+journal.sqlite*

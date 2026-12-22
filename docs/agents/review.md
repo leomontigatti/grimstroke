@@ -13,6 +13,9 @@ A diff that touches any of these goes to the full review:
   (presence, typing, history, reconnects, stop signals, the one-client lock,
   linking and passkeys).
 - **What reaches a log**: redaction and masking in `src/logic.rs`.
+- **Customers' messages**: what is handed over and what is dropped
+  (`src/receive.rs`), and what is on disk until then (`src/journal.rs`,
+  `src/contract.rs`).
 - **Dependencies and toolchain**: `Cargo.toml`, `Cargo.lock`,
   `rust-toolchain.toml` (ADR-0001).
 - **The gates**: workflows, the git hook, the PR-title script and this file.
@@ -22,6 +25,7 @@ The paths, for `review.py`:
 ```review-paths
 full connection and anti-ban: ^src/main\.rs$
 full logs and redaction: ^src/logic\.rs$
+full customers' messages: ^src/(contract|journal|receive)\.rs$
 full dependencies: ^Cargo\.(toml|lock)$
 full dependencies: ^rust-toolchain\.toml$
 full checks: ^\.github/workflows/

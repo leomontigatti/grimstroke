@@ -30,6 +30,18 @@ grimstroke's refusal to use the number after an enforcement signal (a 463 or
 the file.
 _Avoid_: ban, pause, halt, block
 
+## Receiving
+
+**`receive`**
+Whether this link also reads the number's one-to-one chats for the product. It is
+chosen when linking and lasts as long as the link.
+_Avoid_: sync, listen, read mode
+
+**`journal`**
+What `receive` has read and the product has not yet taken, kept on the office
+computer.
+_Avoid_: inbox, queue, cache
+
 ## Around grimstroke
 
 **Send agent** _(spoken term)_

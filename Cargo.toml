@@ -5,7 +5,7 @@ edition = "2024"
 # whatsapp-rust's MSRV; the toolchain itself is pinned in rust-toolchain.toml.
 rust-version = "1.95"
 license = "MIT"
-description = "A send-only WhatsApp linked device for manual replies"
+description = "A WhatsApp linked device that sends a product's replies and can hand it the messages"
 repository = "https://github.com/leomontigatti/grimstroke"
 publish = false
 
@@ -15,6 +15,10 @@ publish = false
 whatsapp-rust = { version = "=0.9.0", features = ["passkey"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "fs"] }
 log = "0.4"
+# 0.43 is the release on the libsqlite3-sys that whatsapp-rust bundles.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["cache"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 qrcode = "0.14"
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -22,6 +26,9 @@ base64 = "0.22"
 rand = "0.9"
 regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+flate2 = "1"
 
 [profile.release]
 strip = true

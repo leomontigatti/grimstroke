@@ -1,10 +1,15 @@
-//! grimstroke: the send agent, on whatsapp-rust 0.9.0. A linked device that only
-//! SENDS: never online, never replies, ignores everything inbound, stops on
-//! enforcement signals. Still the prototype's one-shot CLI; the daemon shape is in
-//! docs/references.md.
+//! grimstroke: the send agent, on whatsapp-rust 0.9.0. A linked device that is
+//! never online, never replies on its own and stops on enforcement signals. It
+//! ignores everything inbound, unless linked with receive on: then it journals the
+//! one-to-one chats for the product (docs/adr/0003-receive-mode-one-reader-at-a-time.md).
+//! Still the prototype's one-shot CLI; the daemon shape is in docs/references.md.
 
+mod contract;
+mod journal;
 mod logic;
+mod receive;
 
+use journal::Journal;
 use logic::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -19,7 +24,11 @@ use whatsapp_rust::PresencePolicy;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::passkey::{AssertionRequest, CallbackAuthenticator, PasskeyError};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::types::events::ConnectFailureReason;
+use whatsapp_rust::types::events::{ConnectFailureReason, InboundMessage};
+use whatsapp_rust::{
+    HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, HookResult,
+    InboundDurabilityHook,
+};
 
 // ---------- exit codes ----------
 const EXIT_OK: i32 = 0;
@@ -37,6 +46,9 @@ fn dir() -> &'static Path {
 }
 fn db_path() -> PathBuf {
     dir().join("session.sqlite")
+}
+fn journal_path() -> PathBuf {
+    dir().join("journal.sqlite")
 }
 
 // ---------- logging: JSON lines, ids/codes/timings only ----------
@@ -122,6 +134,8 @@ struct State {
 struct Agent {
     st: Mutex<State>,
     client: OnceLock<Arc<Client>>,
+    /// Open only when the number is linked with receive on.
+    journal: OnceLock<Arc<Mutex<Journal>>>,
     connected: Notify,
     offline_done: Notify,
     read_seen: Notify,
@@ -143,6 +157,7 @@ impl Agent {
                 ..Default::default()
             }),
             client: OnceLock::new(),
+            journal: OnceLock::new(),
             connected: Notify::new(),
             offline_done: Notify::new(),
             read_seen: Notify::new(),
@@ -189,9 +204,83 @@ impl Agent {
             n.notify_one();
         }
     }
+    /// Journals what the library's hooks do not cover: it does not hold back
+    /// WhatsApp's ack for these, so a failed write loses them.
+    fn journal_event(&self, entry: Option<receive::Entry>) {
+        if let (Some(journal), Some(entry)) = (self.journal.get(), entry)
+            && let Err(e) = journal.lock().unwrap().record(vec![entry])
+        {
+            error("journal write failed", json!({"err": e.to_string()}));
+        }
+    }
     fn no_reconnect(&self) {
         if let Some(c) = self.client.get() {
             c.set_auto_reconnect(false);
+        }
+    }
+}
+
+/// Writes to the journal before the library acks to WhatsApp; an error leaves the
+/// message with WhatsApp, which sends it again.
+struct Receiver(Arc<Mutex<Journal>>);
+
+fn history_key(key: &HistorySyncKey) -> [&str; 3] {
+    [&key.chat, &key.sender, &key.id]
+}
+
+#[async_trait::async_trait]
+impl InboundDurabilityHook for Receiver {
+    async fn on_messages(&self, _: Arc<Client>, batch: &[InboundMessage]) -> HookResult<()> {
+        let entries = batch
+            .iter()
+            .filter_map(|m| receive::delivered(&m.info, &m.message))
+            .collect();
+        Ok(self.0.lock().unwrap().record(entries)?)
+    }
+}
+
+#[async_trait::async_trait]
+impl HistorySyncDurabilityHook for Receiver {
+    async fn on_notification(
+        &self,
+        key: &HistorySyncKey,
+        _: &HistorySyncMetadata<'_>,
+        notification: &[u8],
+    ) -> HookResult<()> {
+        let journal = self.0.lock().unwrap();
+        Ok(journal.expect_history(history_key(key), notification)?)
+    }
+
+    async fn on_compressed_chunk(
+        &self,
+        key: &HistorySyncKey,
+        _: &HistorySyncMetadata<'_>,
+        compressed: &[u8],
+    ) -> HookResult<()> {
+        let mut journal = self.0.lock().unwrap();
+        Ok(journal.record_history(history_key(key), compressed)?)
+    }
+}
+
+/// Fetches again the history a crash cut off.
+async fn finish_history(client: &Arc<Client>, agent: &Agent) {
+    let Some(journal) = agent.journal.get() else {
+        return;
+    };
+    let unfinished = match journal.lock().unwrap().unfinished_history() {
+        Ok(unfinished) => unfinished,
+        Err(e) => return error("journal read failed", json!({"err": e.to_string()})),
+    };
+    for ([chat, sender, id], notification) in unfinished {
+        let key = HistorySyncKey::new(chat, sender, id);
+        if let Err(e) = client
+            .replay_history_sync_notification(&key, &notification)
+            .await
+        {
+            warn(
+                "history chunk not fetched; kept for the next connection",
+                json!({"err": redact(&e.to_string())}),
+            );
         }
     }
 }
@@ -383,6 +472,7 @@ impl EventHandler for Handler {
                 a.acked.notify_one();
             }
             Event::Receipt(r) => {
+                a.journal_event(receive::received(r));
                 let mut mine = vec![];
                 let mut sent_at = None;
                 for id in &r.message_ids {
@@ -408,6 +498,9 @@ impl EventHandler for Handler {
             // ---- inbound: ignored, counted ----
             Event::Messages(batch) => {
                 for m in batch.messages.iter() {
+                    if m.info.unavailable_request_id.is_some() {
+                        a.journal_event(receive::delivered(&m.info, &m.message));
+                    }
                     let s = &m.info.source;
                     let k = match s.chat.server {
                         Server::Group => "msg_group",
@@ -420,7 +513,10 @@ impl EventHandler for Handler {
                 }
             }
             Event::HistorySync(_) => a.count("history_sync (skipped)"),
-            Event::UndecryptableMessage(_) => a.count("undecryptable"),
+            Event::UndecryptableMessage(m) => {
+                a.count("undecryptable");
+                a.journal_event(receive::undecryptable(&m.info));
+            }
             Event::SelfPushNameUpdated(_) => info("own push name received", json!({})),
             other => a.count(format!("evt_{:?}", other.kind())),
         }
@@ -478,24 +574,38 @@ async fn build(agent: &Arc<Agent>, pair_code: Option<String>) -> Bot {
     let store = SqliteStore::open(db_path().to_str().expect("utf8 path"))
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
+    let journal = Journal::open(&journal_path())
+        .unwrap_or_else(|e| fatal("open journal", json!({"err": e.to_string()})));
+    let receive = journal
+        .receive()
+        .unwrap_or_else(|e| fatal("read journal", json!({"err": e.to_string()})));
     #[cfg(unix)]
-    {
+    for path in [db_path(), journal_path()] {
         use std::os::unix::fs::PermissionsExt as _;
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::set_permissions(
-                format!("{}{suffix}", db_path().display()),
+                format!("{}{suffix}", path.display()),
                 std::fs::Permissions::from_mode(0o600),
             );
         }
     }
     // Anti-ban: library default DeviceProps (os "rust", platform UNKNOWN),
     // i.e. no with_device_props. Never announce "available" (default policy is
-    // Automatic = available on connect). Don't process history sync.
+    // Automatic = available on connect). With receive off, don't process history.
     let mut b = Bot::builder()
         .with_backend(store)
         .with_presence_policy(PresencePolicy::Manual)
-        .skip_history_sync()
         .with_event_handler(Handler(agent.clone()));
+    if receive {
+        let journal = Arc::new(Mutex::new(journal));
+        let _ = agent.journal.set(journal.clone());
+        let receiver = Arc::new(Receiver(journal));
+        b = b
+            .with_inbound_durability_hook_arc(receiver.clone())
+            .with_history_sync_durability_hook_arc(receiver);
+    } else {
+        b = b.skip_history_sync();
+    }
     if let Some(phone) = pair_code {
         b = b.with_pair_code(PairCodeOptions {
             phone_number: phone,
@@ -549,17 +659,30 @@ async fn set_unavailable(client: &Client) {
 // ---------- commands ----------
 
 async fn cmd_link(args: &[String]) {
-    let code = match args {
+    let receive = args.first().is_some_and(|a| a == "--receive");
+    let code = match &args[usize::from(receive)..] {
         [] => None,
         [f, p] if f == "--code" => {
             Some(parse_phone(p).unwrap_or_else(|e| fatal("bad --code phone", json!({"err": e}))))
         }
         _ => usage_exit(),
     };
+    // Receive mode belongs to the link: a number already linked keeps its own.
+    let set_receive = |on| {
+        Journal::open(&journal_path())
+            .and_then(|j| {
+                let before = j.receive()?;
+                j.set_receive(on)?;
+                Ok(before)
+            })
+            .unwrap_or_else(|e| fatal("write journal", json!({"err": e.to_string()})))
+    };
+    let before = set_receive(receive);
     let agent = Agent::new();
     let bot = build(&agent, code).await;
     let client = bot.client();
     if let Some(pn) = client.pn() {
+        set_receive(before);
         fatal(
             "already linked; run logout first",
             json!({"self": mask_phone(&pn.user), "device": pn.device}),
@@ -668,6 +791,8 @@ async fn cmd_send(args: &[String]) {
         return shutdown(handle, &agent).await;
     }
     set_unavailable(&client).await;
+    let (c, a) = (client.clone(), agent.clone());
+    tokio::spawn(async move { finish_history(&c, &a).await });
 
     let id = client.generate_message_id();
     let id_s = id.as_str().to_string();
@@ -803,7 +928,7 @@ async fn cmd_status() {
     let pn = client.pn();
     info(
         "status",
-        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "device_props_os": "rust (library default)"}),
+        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": agent.journal.get().is_some(), "to_hand_over": agent.journal.get().and_then(|j| j.lock().unwrap().waiting().ok()), "device_props_os": "rust (library default)"}),
     );
     drop(bot);
 }
@@ -847,9 +972,11 @@ fn remove_session() {
 
 fn usage() {
     eprintln!(
-        "grimstroke (whatsapp-rust 0.9.0) - send-only WhatsApp linked device
+        "grimstroke (whatsapp-rust 0.9.0) - WhatsApp linked device
 
-  grimstroke link [--code <phone>]          link as a companion (QR by default)
+  grimstroke link [--receive] [--code <phone>]
+                                            link as a companion (QR by default);
+                                            --receive journals its one-to-one chats
   grimstroke send [--wait <secs>] [--no-typing] <phone|self> <text>
   grimstroke status                         local session info (no network)
   grimstroke logout [--local-only]          unlink from the phone, delete session
