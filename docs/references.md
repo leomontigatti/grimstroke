@@ -58,9 +58,9 @@ watched receipts on Linux, in December 2026. What it showed about the library:
   `MissingTcToken` ("may indicate a reachout timelock"), 475 is
   `NackReason::NewChatMessagesCapped`.
 - **Reconnects**: the library backs off in Fibonacci steps with jitter, up to
-  900 s. `run` goes on for as long as it takes, but after 3 connections in a row that
-  did not last 10 minutes it rests 15 minutes before each new one, until one does
-  last. The one-shot commands give up after 3 disconnects. All turn auto-reconnect
+  900 s. `run` goes on for as long as it takes, but after 3 tries in a row that
+  failed, or gave a connection of less than 10 minutes, it rests 15 minutes before
+  each new one, until one does last. The one-shot commands give up after 3 disconnects. All turn auto-reconnect
   off on logout, stream-replaced, client-outdated or a stop signal.
 - **Stop signals**: a NACK 463 or 475 on our message, `TemporaryBan`,
   `ConnectFailure` 402/403/406, an active `ReachoutTimelockUpdate`, or a

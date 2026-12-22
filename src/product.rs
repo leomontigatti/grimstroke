@@ -80,6 +80,14 @@ impl Inbox {
         Ok(new)
     }
 
+    /// Puts what `stage` wrote in its place.
+    pub fn replace(staged: &Path, path: &Path) -> std::io::Result<()> {
+        std::fs::rename(staged, path).inspect_err(|_| {
+            // It holds the token.
+            let _ = std::fs::remove_file(staged);
+        })
+    }
+
     /// A file a send names, or nothing when the product cannot give it. Blocks.
     pub fn file(&self, media_id: &str) -> Option<Vec<u8>> {
         let request = http(transfer_limit(MAX_FILE))
@@ -697,6 +705,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_pairing_that_cannot_be_saved_leaves_no_token() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-pair-{}", std::process::id()));
+        let path = dir.join("product.json");
+        // Nothing is renamed over a directory with something in it.
+        std::fs::create_dir_all(path.join("in the way")).unwrap();
+        let inbox: Inbox = serde_json::from_value(json!({"url": "", "token": "t"})).unwrap();
+        let staged = inbox.stage(&path).unwrap();
+        assert!(Inbox::replace(&staged, &path).is_err());
+        assert!(!staged.exists());
+        #[cfg(target_os = "linux")]
+        {
+            // A disk with no room.
+            std::os::unix::fs::symlink("/dev/full", &staged).unwrap();
+            assert!(inbox.stage(&path).is_err());
+            assert!(staged.symlink_metadata().is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn an_answer_to_a_file_says_if_it_is_worth_trying_again() {
         let (product, inbox) = Product::new().await;
@@ -746,10 +774,11 @@ mod tests {
         let (product, inbox) = Product::new().await;
         let (_status, statuses) = watch::channel(Status::default());
         let test = async {
+            // Before the connection: its silence is counted from there.
+            let started = Instant::now();
             let mut socket = product.accept().await;
             assert_eq!(frame(&mut socket).await["type"], "status");
             tokio::time::pause();
-            let started = Instant::now();
             let mut pings = 0;
             while let Some(Ok(message)) = socket.next().await {
                 pings += usize::from(message.as_text() == Some("ping"));

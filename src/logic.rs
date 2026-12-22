@@ -49,35 +49,37 @@ pub fn send_gap(r: f64) -> Duration {
     Duration::from_secs_f64(2.0 + 4.0 * r)
 }
 
-/// When `run` connects again after WhatsApp's connection drops. The library's own
-/// waits, which grow with each try, come on top.
+/// When `run` connects again. It counts the tries, not the drops: the library tells
+/// of no drop when a dial or a login fails. Its own waits, which grow with each try,
+/// come on top.
 #[derive(Debug, Default)]
 pub struct Reconnects {
-    /// Drops in a row of connections that did not last.
-    quick: u32,
+    /// Since a connection last lasted.
+    tries: u32,
 }
 
 impl Reconnects {
     const LASTED: Duration = Duration::from_secs(10 * 60);
-    const TRIES: u32 = 3;
+    const QUICK: u32 = 3;
     const REST: Duration = Duration::from_secs(15 * 60);
 
-    /// A connection dropped after this long.
-    pub fn dropped(&mut self, after: Duration) {
-        self.quick = if after >= Self::LASTED {
-            0
-        } else {
-            self.quick.saturating_add(1)
-        };
-    }
-
-    /// How long to wait before the next one.
-    pub fn rest(&self) -> Duration {
-        if self.quick < Self::TRIES {
+    /// How long to wait before the next try, given how long the last one was
+    /// connected.
+    pub fn next(&mut self, last: Duration) -> Duration {
+        if last >= Self::LASTED {
+            self.start_over();
+        }
+        let rest = if self.tries < Self::QUICK {
             Duration::ZERO
         } else {
             Self::REST
-        }
+        };
+        self.tries = self.tries.saturating_add(1);
+        rest
+    }
+
+    pub fn start_over(&mut self) {
+        self.tries = 0;
     }
 }
 
@@ -287,16 +289,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn three_quick_drops_in_a_row_slow_the_reconnects_until_one_lasts() {
-        let (quick, lasted) = (Duration::from_secs(599), Duration::from_secs(600));
+    fn three_quick_failures_in_a_row_slow_the_reconnects_until_one_lasts() {
+        let (failed, quick, lasted) = (0, 599, 600);
         let mut reconnects = Reconnects::default();
-        let mut rest = |after| {
-            reconnects.dropped(after);
-            reconnects.rest().as_secs() / 60
+        let mut rests = |lasts: [u64; 4]| {
+            lasts.map(|last| reconnects.next(Duration::from_secs(last)).as_secs() / 60)
         };
-        assert_eq!([quick, quick, lasted].map(&mut rest), [0, 0, 0]);
-        assert_eq!([quick, quick, quick, quick].map(&mut rest), [0, 0, 15, 15]);
-        assert_eq!([lasted, quick].map(&mut rest), [0, 0]);
+        // The first is the first connection of all.
+        assert_eq!(rests([failed, quick, failed, quick]), [0, 0, 0, 15]);
+        assert_eq!(rests([quick, lasted, quick, failed]), [15, 0, 0, 0]);
+        assert_eq!(rests([failed, failed, lasted, quick]), [15, 15, 0, 0]);
     }
 
     #[test]

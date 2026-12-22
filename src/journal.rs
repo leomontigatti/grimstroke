@@ -85,7 +85,7 @@ pub struct Journal {
     closed: Cell<bool>,
 }
 
-pub const CLOSED: &str = "the link is ending";
+const CLOSED: &str = "the link is ending";
 
 /// A file the product has yet to get, as one message names it.
 pub struct WaitingFile {
@@ -254,22 +254,23 @@ impl Journal {
         self.db.execute(delete, [message_id]).map(|_| ())
     }
 
-    pub fn closed(&self) -> bool {
-        self.closed.get()
-    }
-
     /// Takes nothing more in, unless a file is still to be fetched. What comes later
     /// stays on the phone, and no message is handed over without its file.
     pub fn close_once_fetched(&self) -> Result<bool> {
         self.closed.set(self.files_to_fetch()? == 0);
-        Ok(self.closed())
+        Ok(self.closed.get())
+    }
+
+    fn taking_in(&self) -> HookResult<()> {
+        if self.closed.get() {
+            return Err(CLOSED.into());
+        }
+        Ok(())
     }
 
     /// Records what WhatsApp brings, for it to be acked. An error leaves it there.
     pub fn take_in(&mut self, entries: Vec<Entry>) -> HookResult<()> {
-        if self.closed() {
-            return Err(CLOSED.into());
-        }
+        self.taking_in()?;
         Ok(self.record(entries)?)
     }
 
@@ -436,7 +437,8 @@ impl Journal {
 
     /// Keeps a history notification until its messages are here. One already settled
     /// stays settled: a replay announces it again.
-    pub fn expect_history(&self, key: &HistorySyncKey, notification: &[u8]) -> Result<()> {
+    pub fn expect_history(&self, key: &HistorySyncKey, notification: &[u8]) -> HookResult<()> {
+        self.taking_in()?;
         self.db.execute(
             "INSERT OR IGNORE INTO history VALUES (?1, ?2, ?3, ?4)",
             params![key.chat, key.sender, key.id, notification],
@@ -884,10 +886,11 @@ mod tests {
         assert!(!j.history_coming().unwrap());
         connected_ago(100);
         j.history_cut_off().unwrap();
-        // However long WhatsApp is away, the time starts at the next connection.
-        let left = "SELECT EXISTS (SELECT 1 FROM setting WHERE name = 'history_since')";
-        let left: bool = j.db.query_row(left, [], |r| r.get(0)).unwrap();
-        assert!(!left && j.history_coming().unwrap());
+        j.history_can_come().unwrap();
+        // Its time starts at that connection, not at the first.
+        let later = "UPDATE setting SET value = value - 550 WHERE name = 'history_since'";
+        j.db.execute(later, []).unwrap();
+        assert!(j.history_coming().unwrap());
     }
 
     #[test]

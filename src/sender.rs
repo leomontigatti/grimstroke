@@ -217,29 +217,32 @@ impl<N: Number> Sender<N> {
     }
 
     /// Waits for a chat not known yet, which may come with the history still arriving.
-    /// Its time only runs while WhatsApp is connected.
+    /// Its time only runs while WhatsApp is connected, over as many connections as that
+    /// takes: the other sends wait too.
     async fn find_chat(&self, chat_id: &str) -> rusqlite::Result<Result<(), SendError>> {
-        let (mut seen, mut until) = (None, Instant::now());
+        let (mut seen, mut left) = (None, HISTORY);
         loop {
-            let Some(connection) = self.number.ready().await else {
+            if self.number.ready().await.is_none() {
                 return Ok(Err(SendError::NotSent));
-            };
+            }
             let (progress, receive) = {
                 let status = self.status.borrow();
                 (status.history_progress, status.receive == Some(true))
             };
-            if seen != Some((connection, progress)) {
-                (seen, until) = (Some((connection, progress)), Instant::now() + HISTORY);
+            if progress != seen {
+                (seen, left) = (progress, HISTORY);
             }
             // This before the chat: the last of the history can come in between.
             let coming = progress.is_some() || self.journal.lock().unwrap().history_coming()?;
             if self.address(chat_id)?.is_some() {
                 return Ok(Ok(()));
             }
-            if !receive || !coming || Instant::now() >= until {
+            if !receive || !coming || left.is_zero() {
                 return Ok(Err(SendError::UnknownChat));
             }
-            sleep(Duration::from_secs(5)).await;
+            let look = Duration::from_secs(5);
+            sleep(look).await;
+            left = left.saturating_sub(look);
         }
     }
 
@@ -327,6 +330,7 @@ mod tests {
     use crate::contract::{Item, WhatsApp};
     use crate::receive::Entry;
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
 
     /// Records what reaches WhatsApp.
     struct Fake {
@@ -334,6 +338,7 @@ mod tests {
         /// None: WhatsApp never answers, and read receipts fail.
         answer: Option<SendStatus>,
         ready: bool,
+        away: Arc<AtomicBool>,
         connection: Arc<AtomicU64>,
         /// Happens once, while "typing…" shows.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + std::marker::Send>>>,
@@ -342,6 +347,9 @@ mod tests {
     #[async_trait::async_trait]
     impl Number for Fake {
         async fn ready(&self) -> Option<u64> {
+            while self.away.load(Ordering::SeqCst) {
+                sleep(Duration::from_secs(1)).await;
+            }
             let connection = self.connection.load(Ordering::SeqCst);
             self.ready.then_some(connection)
         }
@@ -428,6 +436,7 @@ mod tests {
             sent: sent.clone(),
             answer: Some(SendStatus::Sent),
             ready: true,
+            away: Arc::default(),
             connection: Arc::default(),
             meanwhile: Mutex::default(),
         };
@@ -701,18 +710,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_chat_has_its_time_again_on_a_new_connection() {
-        let connection = Arc::<AtomicU64>::default();
-        let test = test_with(|number| number.connection = connection.clone());
+    async fn an_unknown_chat_has_its_time_connected_and_no_more() {
+        let away = Arc::<AtomicBool>::default();
+        let mut test = test_with(|number| number.away = away.clone());
         test.journal.lock().unwrap().set_receive(true).unwrap();
         test.put(json!({"chat_id": "lid:2"}));
-        sleep(HISTORY - Duration::from_secs(60)).await;
-        connection.fetch_add(1, Ordering::SeqCst);
-        sleep(HISTORY - Duration::from_secs(60)).await;
-        let chats = vec![chat(Some("2"), None)];
-        test.journal.lock().unwrap().record(chats).unwrap();
-        sleep(Duration::from_secs(60)).await;
-        assert_eq!(test.sent()[1], format!("{ID} to 2@lid"));
+        let minutes = |n: u64| sleep(Duration::from_secs(n * 60));
+        for _ in 0..3 {
+            minutes(3).await;
+            away.store(true, Ordering::SeqCst);
+            minutes(60).await;
+            away.store(false, Ordering::SeqCst);
+        }
+        assert!(test.answers.try_recv().is_err());
+        minutes(2).await;
+        assert!(test.answers.try_recv().unwrap().contains("unknown_chat"));
     }
 
     #[tokio::test(start_paused = true)]
