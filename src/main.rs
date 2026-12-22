@@ -2,8 +2,10 @@
 //! never online, never replies on its own and stops on enforcement signals. It
 //! ignores everything inbound, unless linked with receive on: then it journals the
 //! one-to-one chats for the product (docs/adr/0003-receive-mode-one-reader-at-a-time.md).
-//! One-shot commands, and `run`, which stays connected to WhatsApp and the product.
+//! One-shot commands, and `run`, which stays connected to WhatsApp and the product
+//! and can go in the background.
 
+mod background;
 mod contract;
 mod files;
 mod journal;
@@ -1798,6 +1800,8 @@ fn usage() {
                                             pair with the product's inbox; --replace
                                             deletes what another inbox had yet to take
   grimstroke run                            stay connected to WhatsApp and the product
+  grimstroke start                          run in the background, without a window
+  grimstroke autostart on|off               start at each sign-in (Windows only)
   grimstroke status                         local session info (no network)
   grimstroke logout [--local-only]          unlink from the phone, delete session
   grimstroke wamid <wamid.…>                decode a Cloud API wamid (no network)
@@ -1831,7 +1835,8 @@ fn main() {
     if args.is_empty() {
         usage_exit();
     }
-    let d = std::fs::canonicalize(&d).unwrap_or(d);
+    // Not `canonicalize`: on Windows it gives a form not every program takes.
+    let d = std::path::absolute(&d).unwrap_or(d);
     DIR.set(d).ok();
     let mut oo = OpenOptions::new();
     oo.create(true).append(true);
@@ -1847,6 +1852,22 @@ fn main() {
         "wamid" => {
             cmd_wamid(&args);
             std::process::exit(EXIT.load(Ordering::SeqCst));
+        }
+        "start" if args.is_empty() => {
+            // `run` takes the lock itself.
+            background::start(dir())
+                .unwrap_or_else(|e| fatal("start", json!({"err": format!("{:?}", e.kind())})));
+            return info("started; agent.log tells how it goes", json!({}));
+        }
+        "autostart" => {
+            let on = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                ["on"] => true,
+                ["off"] => false,
+                _ => usage_exit(),
+            };
+            background::at_sign_in(dir(), on)
+                .unwrap_or_else(|e| fatal("autostart not changed", json!({"why": e})));
+            return info("autostart", json!({"on": on}));
         }
         "link" | "send" | "pair" | "run" | "logout" | "status" => {}
         _ => usage_exit(),

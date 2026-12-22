@@ -81,7 +81,7 @@ at once: the product's connection, the sends, the files and the life of the link
 ## Breadth
 
 - **Every exit path.** A change to how the agent stops, links or sends is
-  checked on each command (`link`, `send`, `pair`, `run`, `logout`, `status`) and each exit
+  checked on each command (`link`, `send`, `pair`, `run`, `start`, `autostart`, `logout`, `status`) and each exit
   code.
 - **Every platform.** Paths, file permissions, locks and signals are checked
   for Windows as well as Linux (CI's `test` job runs the tests on Windows, not

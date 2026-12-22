@@ -160,7 +160,7 @@ copied into grimstroke.
 - **Windows installer without admin** (Velo's `crates/setup`, one binary that
   installs and uninstalls): files in `%LOCALAPPDATA%\Programs\<app>`,
   registry under HKCU, "start at sign-in" as an `HKCU\…\CurrentVersion\Run`
-  value, an `asInvoker` manifest so a file named "setup" triggers no UAC
+  value (grimstroke's `autostart` sets it already), an `asInvoker` manifest so a file named "setup" triggers no UAC
   prompt, and an `uninstall.exe` registered for "Installed apps". Velo also
   ships a winget manifest.
 

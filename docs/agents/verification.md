@@ -125,6 +125,15 @@ the QR and `status` goes `linking`, `connecting`, `connected`; an `unlink` takes
 device off the phone, and leaves no `session.sqlite`, on Windows too. The QR's text is
 in no log.
 
+### In the background
+
+Paths: `src/background.rs`, `tests/background.rs`, `src/main.rs` (`main`).
+
+`--dir <empty directory> start` returns at once, exit 0, and its `agent.log` soon says
+`not paired`. CI's Windows job also sets, reads and deletes a sign-in value of its own.
+By hand on Windows: after `autostart on`, sign out and in; Task Manager shows
+grimstroke, no window stays open, and `status` says another process holds the session.
+
 ### Link, send and stop
 
 Paths: `src/main.rs` (`cmd_link`, `cmd_send`, `handle_event`), `src/logic.rs`
