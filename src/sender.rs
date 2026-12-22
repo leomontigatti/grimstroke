@@ -28,13 +28,14 @@ pub trait Number: std::marker::Send + Sync {
     /// Waits until sends can go out, and says on which connection. Nothing when this
     /// link never will again.
     async fn ready(&self) -> Option<u64>;
-    /// Shows "typing…" for this long.
-    async fn typing(&self, to: &Jid, time: Duration);
+    /// Shows "typing…" for this long. This, a send and a read go out on that
+    /// connection or not at all.
+    async fn typing(&self, on: u64, to: &Jid, time: Duration);
     /// Uploads a file and builds the message that carries it.
     async fn file_message(&self, content: &Content, file: Vec<u8>) -> Option<wa::Message>;
-    async fn send(&self, to: &Jid, message_id: &str, message: wa::Message) -> SendStatus;
+    async fn send(&self, on: u64, to: &Jid, message_id: &str, message: wa::Message) -> SendStatus;
     /// False when it is worth trying again.
-    async fn read(&self, chat: &Jid, message_ids: &[String]) -> bool;
+    async fn read(&self, on: u64, chat: &Jid, message_ids: &[String]) -> bool;
 }
 
 pub struct Sender<N> {
@@ -111,6 +112,7 @@ impl<N: Number> Sender<N> {
         id: &str,
         frame: &Value,
     ) -> rusqlite::Result<Result<SendStatus, SendError>> {
+        let link = self.status.borrow().link_id.clone();
         let Some(send) = Send::deserialize(frame).ok().filter(valid) else {
             return Ok(Err(SendError::Invalid));
         };
@@ -152,14 +154,18 @@ impl<N: Number> Sender<N> {
         // WhatsApp can be away for hours in between, and a phone pass to someone else.
         // So the message goes out on the connection that showed the typing, to an
         // address that is still the chat's.
-        let to = loop {
+        let (on, to) = loop {
             let Some(connection) = self.number.ready().await else {
                 return Ok(Err(SendError::NotSent));
             };
+            // Another number can have been linked meanwhile.
+            if self.status.borrow().link_id != link {
+                return Ok(Err(SendError::NotSent));
+            }
             let Some(to) = self.address(&send.chat_id)? else {
                 return Ok(Err(SendError::UnknownChat));
             };
-            self.number.typing(&to, typing).await;
+            self.number.typing(connection, &to, typing).await;
             if self.number.ready().await != Some(connection) {
                 continue;
             }
@@ -167,14 +173,14 @@ impl<N: Number> Sender<N> {
             let journal = self.journal.lock().unwrap();
             if self.address_in(&journal, &send.chat_id)?.as_ref() == Some(&to) {
                 journal.set_sent(id, None)?;
-                break to;
+                break (connection, to);
             }
         };
         info(
             "sending",
             json!({"id": id, "text_chars": text.chars().count(), "file": media.is_some()}),
         );
-        let status = self.number.send(&to, id, message).await;
+        let status = self.number.send(on, &to, id, message).await;
         self.next = Instant::now() + send_gap(rand::random());
         info("send done", json!({"id": id, "result": status}));
         Ok(Ok(status))
@@ -247,12 +253,14 @@ impl<N: Number> Sender<N> {
             let mut done = false;
             for wait in [0, 5, 30] {
                 sleep(Duration::from_secs(wait)).await;
-                let ready = self.number.ready().await.is_some();
-                done = match self.address(&read.chat_id)? {
-                    Some(chat) => ready && self.number.read(&chat, &read.message_ids).await,
-                    None => true,
+                let ready = self.number.ready().await;
+                let ready = ready.filter(|_| self.status.borrow().link_id == link);
+                done = match (self.address(&read.chat_id)?, ready) {
+                    (Some(chat), Some(on)) => self.number.read(on, &chat, &read.message_ids).await,
+                    (Some(_), None) => false,
+                    (None, _) => true,
                 };
-                if done || !ready {
+                if done || ready.is_none() {
                     break;
                 }
             }
@@ -334,7 +342,7 @@ mod tests {
             let connection = self.connection.load(Ordering::SeqCst);
             self.ready.then_some(connection)
         }
-        async fn typing(&self, to: &Jid, time: Duration) {
+        async fn typing(&self, _: u64, to: &Jid, time: Duration) {
             self.sent.lock().unwrap().push(format!("typing {to}"));
             sleep(time).await;
             if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
@@ -344,14 +352,15 @@ mod tests {
         async fn file_message(&self, _: &Content, _: Vec<u8>) -> Option<wa::Message> {
             Some(wa::Message::default())
         }
-        async fn send(&self, to: &Jid, id: &str, _: wa::Message) -> SendStatus {
+        async fn send(&self, on: u64, to: &Jid, id: &str, _: wa::Message) -> SendStatus {
+            assert_eq!(on, self.connection.load(Ordering::SeqCst));
             self.sent.lock().unwrap().push(format!("{id} to {to}"));
             match &self.answer {
                 Some(answer) => answer.clone(),
                 None => std::future::pending().await,
             }
         }
-        async fn read(&self, chat: &Jid, ids: &[String]) -> bool {
+        async fn read(&self, _: u64, chat: &Jid, ids: &[String]) -> bool {
             self.sent
                 .lock()
                 .unwrap()

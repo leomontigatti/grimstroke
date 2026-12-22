@@ -7,14 +7,15 @@
 mod contract;
 mod files;
 mod journal;
+mod link;
 mod logic;
 mod product;
 mod receive;
 mod sender;
 
-use contract::{Content, MAX_FILE, SendStatus, Status, Unavailable, WhatsApp};
+use contract::{Content, MAX_FILE, Qr, SendStatus, Status, Unavailable, WhatsApp};
 use files::{Fetched, Put};
-use journal::Journal;
+use journal::{Ending, Journal};
 use logic::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -22,7 +23,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
 use whatsapp_rust::PresencePolicy;
@@ -151,7 +152,8 @@ struct State {
 
 struct Agent {
     st: Mutex<State>,
-    client: OnceLock<Arc<Client>>,
+    /// Weak: the client holds this agent, and its files stay open while it lives.
+    client: OnceLock<Weak<Client>>,
     /// Open only when the number is linked with receive on.
     journal: OnceLock<Arc<Mutex<Journal>>>,
     connected: Notify,
@@ -160,10 +162,14 @@ struct Agent {
     paired: Notify,
     pair_failed: Notify,
     acked: Notify,
-    /// How many times WhatsApp connected: the number of the connection now.
+    /// The number of the connection now; no other agent of this process has it.
     connection: AtomicU64,
-    /// WhatsApp will not be connected to again by this process.
-    over: Notify,
+    /// `run`, when it is what this agent works for.
+    run: Option<mpsc::UnboundedSender<link::Event>>,
+    /// Being shut down: what WhatsApp still says changes nothing.
+    done: AtomicBool,
+    /// Why linking failed, in the contract's words.
+    no_link: Mutex<&'static str>,
     status: watch::Sender<Status>,
     stopped: AtomicBool,
     disconnects: AtomicU32,
@@ -174,6 +180,12 @@ const MAX_RECONNECTS: u32 = 3;
 
 impl Agent {
     fn new() -> Arc<Self> {
+        Self::with(watch::Sender::default(), None)
+    }
+    fn with(
+        status: watch::Sender<Status>,
+        run: Option<mpsc::UnboundedSender<link::Event>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             st: Mutex::new(State {
                 start: Some(Instant::now()),
@@ -187,13 +199,21 @@ impl Agent {
             paired: Notify::new(),
             pair_failed: Notify::new(),
             acked: Notify::new(),
-            over: Notify::new(),
-            status: watch::Sender::default(),
+            run,
+            done: AtomicBool::new(false),
+            no_link: Mutex::new("link_failed"),
+            status,
             stopped: AtomicBool::new(false),
             disconnects: AtomicU32::new(0),
             connection: AtomicU64::new(0),
             passkey: AtomicBool::new(false),
         })
+    }
+    fn client(&self) -> Option<Arc<Client>> {
+        self.client.get()?.upgrade()
+    }
+    fn set_client(&self, client: &Arc<Client>) {
+        let _ = self.client.set(Arc::downgrade(client));
     }
     fn t(&self) -> String {
         ms(self.st.lock().unwrap().start.unwrap().elapsed())
@@ -214,10 +234,14 @@ impl Agent {
             "STOP: enforcement signal, stopping and refusing further connects",
             json!({"reason": reason, "detail": f}),
         );
-        if let Some(c) = self.client.get() {
+        if let Some(c) = self.client() {
             c.set_auto_reconnect(false);
         }
-        self.set_whatsapp(WhatsApp::Stopped, Some(reason));
+        set_stopped(&self.status, reason);
+        // Even while being shut down: a stop is never missed.
+        if let Some(run) = &self.run {
+            let _ = run.send(link::Event::Over);
+        }
         EXIT.store(EXIT_STOP, Ordering::SeqCst);
         // wake every waiter so the command unwinds and shuts down
         for n in [
@@ -227,20 +251,30 @@ impl Agent {
             &self.paired,
             &self.pair_failed,
             &self.acked,
-            &self.over,
         ] {
             n.notify_one();
         }
     }
-    /// Nothing replaces a stop: only a person ends it.
-    fn set_whatsapp(&self, whatsapp: WhatsApp, reason: Option<&str>) {
-        self.status.send_if_modified(|s| {
-            let free = s.whatsapp != WhatsApp::Stopped;
-            if free {
-                s.whatsapp = whatsapp;
-                s.reason = reason.map(Into::into);
+    fn tell_run(&self, event: link::Event) {
+        if let Some(run) = &self.run
+            && !self.done.load(Ordering::SeqCst)
+        {
+            let _ = run.send(event);
+        }
+    }
+    /// Only a live link moves between these two: a stop, or an end the product was
+    /// told of, stays.
+    fn set_online(&self, online: bool) {
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        self.status.send_modify(|s| {
+            s.online = online && s.whatsapp != WhatsApp::Stopped;
+            match (s.whatsapp, online) {
+                (WhatsApp::Connecting, true) => s.whatsapp = WhatsApp::Connected,
+                (WhatsApp::Connected, false) => s.whatsapp = WhatsApp::Connecting,
+                _ => {}
             }
-            free
         });
     }
     /// Journals what the library's hooks do not cover: it does not hold back
@@ -253,11 +287,19 @@ impl Agent {
         }
     }
     fn no_reconnect(&self) {
-        if let Some(c) = self.client.get() {
+        if let Some(c) = self.client() {
             c.set_auto_reconnect(false);
         }
-        self.over.notify_one();
+        self.tell_run(link::Event::Over);
     }
+}
+
+fn set_stopped(status: &watch::Sender<Status>, reason: &str) {
+    status.send_modify(|s| {
+        s.whatsapp = WhatsApp::Stopped;
+        s.reason = Some(reason.into());
+        (s.qr, s.online) = (None, false);
+    });
 }
 
 /// Writes to the journal before the library acks to WhatsApp; an error leaves the
@@ -301,6 +343,9 @@ impl HistorySyncDurabilityHook for Receiver {
             journal::import_history(&journal, &key, &compressed)
         })
         .await??;
+        let Some(skipped) = skipped else {
+            return Ok(());
+        };
         if skipped > 0 {
             warn("history chats could not be read", json!({"count": skipped}));
         }
@@ -347,8 +392,16 @@ impl EventHandler for Handler {
             Event::Connected(_) => {
                 info("connected", json!({"t": a.t()}));
                 a.st.lock().unwrap().draining = Some(Instant::now());
-                a.connection.fetch_add(1, Ordering::SeqCst);
-                a.set_whatsapp(WhatsApp::Connected, None);
+                static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+                let number = CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1;
+                a.connection.store(number, Ordering::SeqCst);
+                if a.run.is_some()
+                    && let Some(journal) = a.journal.get()
+                    && let Err(e) = journal.lock().unwrap().history_can_come()
+                {
+                    error("journal write failed", json!({"err": sqlite_code(&e)}));
+                }
+                a.set_online(true);
                 a.connected.notify_one();
             }
             Event::Disconnected(d) => {
@@ -357,14 +410,7 @@ impl EventHandler for Handler {
                     "disconnected",
                     json!({"reason": format!("{:?}", d.reason), "n": n, "t": a.t()}),
                 );
-                // A stop or a logout is final; only a live link goes back to connecting.
-                a.status.send_if_modified(|s| {
-                    let live = s.whatsapp == WhatsApp::Connected;
-                    if live {
-                        s.whatsapp = WhatsApp::Connecting;
-                    }
-                    live
-                });
+                a.set_online(false);
                 // Capped reconnects: library backoff is Fibonacci+jitter; we allow 3.
                 if n > MAX_RECONNECTS {
                     warn(
@@ -385,9 +431,14 @@ impl EventHandler for Handler {
                 );
                 a.st.lock().unwrap().draining = None;
                 a.offline_done.notify_one();
-                if let Some(client) = a.client.get().cloned() {
+                if let Some(client) = a.client() {
                     let a = a.clone();
-                    tokio::spawn(async move { finish_history(&client, &a).await });
+                    tokio::spawn(async move {
+                        if a.run.is_some() && !a.stopped.load(Ordering::SeqCst) {
+                            set_unavailable(&client).await;
+                        }
+                        finish_history(&client, &a).await
+                    });
                 }
             }
 
@@ -398,13 +449,31 @@ impl EventHandler for Handler {
                     st.qr_n += 1;
                     st.qr_n
                 };
-                show_qr(n, &q.code, q.timeout, a);
+                if a.run.is_none() {
+                    return show_qr(n, &q.code, q.timeout, a);
+                }
+                let until = chrono::Utc::now().timestamp_millis() + q.timeout.as_millis() as i64;
+                a.status.send_if_modified(|s| {
+                    let linking = s.whatsapp == WhatsApp::Linking;
+                    if linking {
+                        s.qr = Some(Qr {
+                            code: q.code.clone(),
+                            expires_at: until,
+                        });
+                    }
+                    linking
+                });
+                info(
+                    "qr handed to the product",
+                    json!({"n": n, "valid": ms(q.timeout)}),
+                );
             }
             Event::PairingQrCodesExhausted(_) => {
                 error(
                     "QR codes exhausted (no scan); nothing was linked",
                     json!({}),
                 );
+                *a.no_link.lock().unwrap() = "qr_expired";
                 a.pair_failed.notify_one();
             }
             Event::PairingCode(c) => {
@@ -430,6 +499,23 @@ impl EventHandler for Handler {
                     && let Err(e) = journal.lock().unwrap().linked_to(&p.id.user)
                 {
                     error("journal write failed", json!({"err": sqlite_code(&e)}));
+                    // `run` looks again at its next start, before it connects.
+                    if a.run.is_some() {
+                        a.no_reconnect();
+                    }
+                }
+                if a.run.is_some()
+                    && let Some(client) = a.client()
+                {
+                    let link = link_id(&client);
+                    a.status.send_modify(|s| {
+                        if s.whatsapp == WhatsApp::Linking {
+                            s.whatsapp = WhatsApp::Connecting;
+                        }
+                        s.qr = None;
+                        s.link_id = Some(link);
+                        s.phone = Some(p.id.user.to_string());
+                    });
                 }
                 info(
                     "pair success",
@@ -504,8 +590,7 @@ impl EventHandler for Handler {
                     "logged out",
                     json!({"on_connect": l.on_connect, "reason": format!("{:?}", l.reason)}),
                 );
-                a.set_whatsapp(WhatsApp::Unlinking, Some("logged_out"));
-                a.no_reconnect();
+                a.set_online(false);
                 if matches!(
                     l.reason,
                     ConnectFailureReason::TempBanned
@@ -513,6 +598,8 @@ impl EventHandler for Handler {
                         | ConnectFailureReason::AccountLocked
                 ) {
                     a.stop("logged_out", json!({"reason": format!("{:?}", l.reason)}));
+                } else {
+                    a.tell_run(link::Event::LoggedOut);
                 }
             }
             Event::StreamReplaced(_) => {
@@ -739,6 +826,11 @@ async fn build(
             ..Default::default()
         });
     }
+    // No test reaches WhatsApp.
+    #[cfg(test)]
+    let b = b
+        .with_transport_factory(tests::NoNetwork)
+        .with_version((2, 3000, 1));
     b.build()
         .await
         .unwrap_or_else(|e| fatal("build client", json!({"err": redact(&e.to_string())})))
@@ -812,7 +904,7 @@ async fn cmd_link(args: &[String]) {
     let agent = Agent::new();
     let bot = build(&agent, code, journal_or_exit(receiving())).await;
     let client = bot.client();
-    let _ = agent.client.set(client.clone());
+    agent.set_client(&client);
     install_passkey_surface(&client, &agent).await;
     let handle = bot.spawn();
 
@@ -896,7 +988,7 @@ async fn cmd_send(args: &[String]) {
         parse_phone(target).unwrap_or_else(|e| fatal("bad phone", json!({"err": e})))
     };
     let jid = Jid::pn(phone.clone());
-    let _ = agent.client.set(client.clone());
+    agent.set_client(&client);
     let handle = bot.spawn();
 
     if !wait(&agent.connected, Duration::from_secs(30)).await
@@ -926,7 +1018,7 @@ async fn cmd_send(args: &[String]) {
     if typing {
         let d = typing_duration(&text, rand::random::<f64>());
         info("typing", json!({"for": ms(d)}));
-        show_typing(&client, &jid, d).await;
+        show_typing(&client, &jid, d, || true).await;
     }
 
     let sent_at = Instant::now();
@@ -971,12 +1063,15 @@ async fn cmd_send(args: &[String]) {
     shutdown(handle, &agent).await;
 }
 
-async fn show_typing(client: &Client, to: &Jid, time: Duration) {
+async fn show_typing(client: &Client, to: &Jid, time: Duration, connected: impl Fn() -> bool) {
     if let Err(e) = client.chatstate().send_composing(to).await {
         warn("composing failed", json!({"err": redact(&e.to_string())}));
     }
     tokio::time::sleep(time).await;
-    if let Err(e) = client.chatstate().send_paused(to).await {
+    // A new connection never said it was typing.
+    if connected()
+        && let Err(e) = client.chatstate().send_paused(to).await
+    {
         warn("paused failed", json!({"err": redact(&e.to_string())}));
     }
 }
@@ -1040,145 +1135,284 @@ async fn cmd_run(args: &[String]) {
         Ok(None) => fatal("not paired; run pair first", json!({})),
         Err(e) => fatal("read pairing", json!({"err": format!("{:?}", e.kind())})),
     };
-    let agent = Agent::new();
-    let stop = read_stop();
-    let mut whatsapp = None;
     // What an earlier link left is this inbox's too, linked now or not. And sends are
     // recorded here, whatever the mode.
     let journal = journal_or_exit(Journal::open(&journal_path()).map(Some));
     let journal = journal.expect("just opened");
     make_private();
-    if db_path().exists() {
-        let on = journal.lock().unwrap().receive();
-        let receive = on.unwrap_or_else(|e| fatal("read journal", json!({"err": sqlite_code(&e)})));
-        let receiving = receive.then(|| journal.clone());
-        let bot = build(&agent, None, receiving).await;
-        let client = bot.client();
-        if let Some(pn) = client.pn() {
-            // Again, in case linking was cut off before it could.
-            if let Err(e) = journal.lock().unwrap().linked_to(&pn.user) {
-                fatal("journal write failed", json!({"err": sqlite_code(&e)}));
-            }
-            agent.status.send_modify(|s| {
-                s.whatsapp = WhatsApp::Connecting;
-                s.link_id = Some(link_id(&client));
-                s.receive = Some(receive);
-                s.phone = Some(pn.user.to_string());
-            });
-            if stop.is_none() {
-                let _ = agent.client.set(client.clone());
-                let (mut status, journal) = (agent.status.subscribe(), journal.clone());
-                tokio::spawn(async move {
-                    let connected = status.wait_for(|s| s.whatsapp == WhatsApp::Connected);
-                    if connected.await.is_ok()
-                        && let Err(e) = journal.lock().unwrap().history_can_come()
-                    {
-                        error("journal write failed", json!({"err": sqlite_code(&e)}));
-                    }
-                });
-                whatsapp = Some((client, bot.spawn()));
-            }
-        }
-    }
+    let status = watch::Sender::<Status>::default();
+    let (links, events) = mpsc::unbounded_channel();
+    let device = Arc::new(Device {
+        status: status.clone(),
+        run: links.clone(),
+        journal: journal.clone(),
+        now: Mutex::default(),
+    });
+    let stop = read_stop();
+    device
+        .resume(stop.is_some())
+        .await
+        .unwrap_or_else(|e| fatal("open journal", json!({"err": sqlite_code(&e)})));
     if let Some(reason) = stop {
         warn(
             "stop marker present, not connecting",
             json!({"reason": reason}),
         );
-        agent.set_whatsapp(WhatsApp::Stopped, Some(&reason));
+        set_stopped(&status, &reason);
     }
     let inbox = Arc::new(inbox);
     let (asked, asks) = mpsc::unbounded_channel();
     let connection = Arc::<AtomicU64>::default();
     let (tell, answers) = mpsc::unbounded_channel();
     let sender = sender::Sender {
-        number: Number(agent.clone()),
+        number: Number(device.clone()),
         inbox: inbox.clone(),
         journal: journal.clone(),
-        status: agent.status.subscribe(),
+        status: status.subscribe(),
         answers: tell,
         connection: connection.clone(),
         next: tokio::time::Instant::now(),
     };
     tokio::spawn(sender.run(asks));
     let sides = Sides {
-        agent: agent.clone(),
+        device: device.clone(),
         inbox: inbox.clone(),
     };
-    tokio::spawn(files::run(sides, journal.clone(), agent.status.subscribe()));
+    tokio::spawn(files::run(sides, journal.clone(), status.subscribe()));
     let wire = product::Wire {
         asked,
         connection,
+        links,
         answers,
     };
-    let serving = product::serve(&inbox, agent.status.subscribe(), journal, wire);
-    // One listener for the whole loop: a new one each turn would miss a Ctrl-C that
-    // comes during a shutdown below.
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(serving, ctrl_c);
-    loop {
+    let serving = product::serve(&inbox, status.subscribe(), journal.clone(), wire);
+    let life = link::Life {
+        device: device.clone(),
+        journal,
+        status,
+        events,
+        pending: Default::default(),
+    };
+    tokio::select! {
+        () = serving => {
+            error("pair this computer again to go on", json!({}));
+            EXIT.store(EXIT_ERR, Ordering::SeqCst);
+        }
+        () = life.run() => {
+            error("WhatsApp's connection is over; run again to reconnect", json!({}));
+            EXIT.store(EXIT_ERR, Ordering::SeqCst);
+        }
+        _ = tokio::signal::ctrl_c() => info("stopping", json!({})),
+    }
+    link::Device::disconnect(&*device).await;
+}
+
+/// The linked device `run` keeps, one agent for each time it connects anew.
+struct Device {
+    status: watch::Sender<Status>,
+    run: mpsc::UnboundedSender<link::Event>,
+    journal: Arc<Mutex<Journal>>,
+    now: Mutex<Option<(Arc<Agent>, BotHandle)>>,
+}
+
+impl Device {
+    fn agent(&self) -> Option<Arc<Agent>> {
+        let now = self.now.lock().unwrap();
+        now.as_ref().map(|(agent, _)| agent.clone())
+    }
+
+    fn client(&self) -> Option<Arc<Client>> {
+        self.agent()?.client()
+    }
+
+    /// Only while that connection is the one there is: the number can have been
+    /// unlinked, and another linked, since.
+    fn on(&self, connection: u64) -> Option<(Arc<Agent>, Arc<Client>)> {
+        let agent = self.agent()?;
+        let client = agent.client()?;
+        (agent.connection.load(Ordering::SeqCst) == connection).then_some((agent, client))
+    }
+
+    async fn build(&self, receive: bool) -> (Arc<Agent>, Bot) {
+        let agent = Agent::with(self.status.clone(), Some(self.run.clone()));
+        let receiving = receive.then(|| self.journal.clone());
+        let bot = build(&agent, None, receiving).await;
+        agent.set_client(&bot.client());
+        (agent, bot)
+    }
+
+    fn start(&self, agent: Arc<Agent>, bot: Bot) {
+        *self.now.lock().unwrap() = Some((agent, bot.spawn()));
+    }
+
+    /// Goes on from what is on disk, and connects if there is a link to use. Whether
+    /// there is one, usable or not.
+    async fn resume(&self, stopped: bool) -> rusqlite::Result<bool> {
+        let (receive, ending) = {
+            let journal = self.journal.lock().unwrap();
+            (journal.receive()?, journal.ending()?)
+        };
+        if db_path().exists() {
+            let (agent, bot) = self.build(receive).await;
+            let client = bot.client();
+            if let Some(pn) = client.pn() {
+                // Again, in case linking was cut off before it could.
+                self.journal.lock().unwrap().linked_to(&pn.user)?;
+                self.status.send_modify(|s| {
+                    if s.whatsapp != WhatsApp::Stopped {
+                        s.whatsapp = match ending {
+                            None => WhatsApp::Connecting,
+                            Some(_) => WhatsApp::Unlinking,
+                        };
+                    }
+                    s.qr = None;
+                    s.link_id = Some(link_id(&client));
+                    s.receive = Some(receive);
+                    s.phone = Some(pn.user.to_string());
+                });
+                if !stopped && matches!(ending, None | Some(Ending::Unlink)) {
+                    self.start(agent, bot);
+                }
+                return Ok(true);
+            }
+        }
+        let mut journal = self.journal.lock().unwrap();
+        match ending {
+            // The session was deleted by hand meanwhile.
+            Some(Ending::Unlink) => journal.set_ending(Some(Ending::Unlinked))?,
+            Some(_) => {}
+            None => journal.give_up_files()?,
+        }
+        Ok(false)
+    }
+}
+
+#[async_trait::async_trait]
+impl link::Device for Device {
+    async fn link(&self, receive: bool) -> Result<(), &'static str> {
+        // What a link cut off left behind.
+        if !link::Device::forget(self).await {
+            return Err("link_failed");
+        }
+        let (agent, bot) = self.build(receive).await;
+        install_passkey_surface(&bot.client(), &agent).await;
+        self.start(agent.clone(), bot);
         tokio::select! {
-            () = &mut serving => {
-                error("pair this computer again to go on", json!({}));
-                EXIT.store(EXIT_ERR, Ordering::SeqCst);
-                break;
+            _ = agent.paired.notified() => {}
+            _ = agent.pair_failed.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                *agent.no_link.lock().unwrap() = "qr_expired";
             }
-            _ = &mut ctrl_c => {
-                info("stopping", json!({}));
-                break;
-            }
-            _ = agent.offline_done.notified() => {
-                if let (Some((client, _)), false) = (&whatsapp, agent.stopped.load(Ordering::SeqCst)) {
-                    set_unavailable(client).await;
-                }
-            }
-            _ = agent.over.notified() => {
-                if let Some((_, handle)) = whatsapp.take() {
-                    shutdown(handle, &agent).await;
-                }
-                let state = agent.status.borrow().whatsapp;
-                if !matches!(state, WhatsApp::Stopped | WhatsApp::Unlinking) {
-                    error("WhatsApp's connection is over; run again to reconnect", json!({}));
-                    EXIT.store(EXIT_ERR, Ordering::SeqCst);
-                    break;
-                }
+        }
+        // Set once it has paired.
+        if self.status.borrow().link_id.is_some() {
+            return Ok(());
+        }
+        let reason = match agent.passkey.load(Ordering::SeqCst) {
+            true => "passkey_required",
+            false => *agent.no_link.lock().unwrap(),
+        };
+        drop(agent);
+        // It can still pair until it is down, and the library can have the phone's
+        // answer without saying so. What is on disk tells.
+        link::Device::disconnect(self).await;
+        let stopped = self.status.borrow().whatsapp == WhatsApp::Stopped;
+        match self.resume(stopped).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(reason),
+            Err(e) => {
+                error("journal failed", json!({"err": sqlite_code(&e)}));
+                // As when pairing cannot be written: the next start looks again.
+                let _ = self.run.send(link::Event::Over);
+                Ok(())
             }
         }
     }
-    if let Some((client, handle)) = whatsapp {
+
+    async fn unlink(&self) -> bool {
+        let Some((agent, client)) = self.agent().zip(self.client()) else {
+            return false;
+        };
+        // The library says "logged out" whatever WhatsApp answers.
+        agent.done.store(true, Ordering::SeqCst);
+        let report = client.logout().await;
+        let confirmed = matches!(report.deregistration, DeregistrationOutcome::Confirmed);
+        if !confirmed {
+            let outcome = redact(&format!("{:?}", report.deregistration));
+            warn("logout not confirmed", json!({"outcome": outcome}));
+        }
+        drop((agent, client));
+        self.disconnect().await;
+        confirmed
+    }
+
+    async fn connect(&self) {
+        let receive = self.status.borrow().receive == Some(true);
+        let (agent, bot) = self.build(receive).await;
+        self.start(agent, bot);
+    }
+
+    async fn disconnect(&self) {
+        let Some((agent, handle)) = self.now.lock().unwrap().take() else {
+            return;
+        };
+        agent.done.store(true, Ordering::SeqCst);
+        let client = handle.client();
         client.set_auto_reconnect(false);
+        let released = client.store_release();
+        drop(client);
         shutdown(handle, &agent).await;
+        drop(agent);
+        self.status.send_modify(|s| s.online = false);
+        // Windows deletes no file that is still open.
+        if tokio::time::timeout(Duration::from_secs(10), released.wait())
+            .await
+            .is_err()
+        {
+            warn("the session is still open", json!({}));
+        }
+    }
+
+    async fn forget(&self) -> bool {
+        self.disconnect().await;
+        remove_session();
+        matches!(db_path().try_exists(), Ok(false))
     }
 }
 
 /// The linked number, for the product's sends.
-struct Number(Arc<Agent>);
+struct Number(Arc<Device>);
 
 #[async_trait::async_trait]
 impl sender::Number for Number {
     async fn ready(&self) -> Option<u64> {
         loop {
             // Before the state: a reconnect in between then counts as one.
-            let connection = self.0.connection.load(Ordering::SeqCst);
+            let agent = self.0.agent();
+            let connection = agent.as_ref().map(|a| a.connection.load(Ordering::SeqCst));
             let state = self.0.status.borrow().whatsapp;
             match state {
                 WhatsApp::Connected => {
                     // As `send`: the offline backlog first, but not for ever.
-                    let since = self.0.st.lock().unwrap().draining;
-                    if since.is_none_or(|since| since.elapsed() > Duration::from_secs(20)) {
-                        return Some(connection);
+                    let since = agent.and_then(|a| a.st.lock().unwrap().draining);
+                    let drained = since.is_none_or(|s| s.elapsed() > Duration::from_secs(20));
+                    if drained && connection.is_some() {
+                        return connection;
                     }
                 }
                 WhatsApp::Connecting => {}
-                WhatsApp::Unlinked | WhatsApp::Unlinking | WhatsApp::Stopped => return None,
+                WhatsApp::Unlinked
+                | WhatsApp::Linking
+                | WhatsApp::Unlinking
+                | WhatsApp::Stopped => return None,
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
-    async fn typing(&self, to: &Jid, time: Duration) {
-        if let Some(client) = self.0.client.get() {
-            show_typing(client, to, time).await;
+    async fn typing(&self, on: u64, to: &Jid, time: Duration) {
+        if let Some((_, client)) = self.0.on(on) {
+            show_typing(&client, to, time, || self.0.on(on).is_some()).await;
         }
     }
 
@@ -1195,7 +1429,7 @@ impl sender::Number for Number {
             Content::Voice { .. } => MediaType::Audio,
             Content::Text { .. } | Content::Unsupported { .. } => return None,
         };
-        let client = self.0.client.get()?;
+        let client = self.0.client()?;
         let upload = match client.upload(file, kind, Default::default()).await {
             Ok(upload) => upload,
             Err(e) => {
@@ -1240,17 +1474,18 @@ impl sender::Number for Number {
 
     async fn send(
         &self,
+        on: u64,
         to: &Jid,
         message_id: &str,
         message: whatsapp_rust::waproto::whatsapp::Message,
     ) -> SendStatus {
         let not_sent = SendStatus::failed(contract::SendError::NotSent);
-        let Some(client) = self.0.client.get() else {
+        let Some((agent, client)) = self.0.on(on) else {
             return not_sent;
         };
         {
             // Receipts are logged for a day after their send.
-            let mut st = self.0.st.lock().unwrap();
+            let mut st = agent.st.lock().unwrap();
             st.watch
                 .retain(|_, sent| sent.elapsed() < Duration::from_secs(24 * 60 * 60));
             st.watch.insert(message_id.into(), Instant::now());
@@ -1278,7 +1513,7 @@ impl sender::Number for Number {
         // A nack still returns Ok from send(); the ServerAck event is the truth.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
-            match self.0.st.lock().unwrap().acks.remove(message_id) {
+            match agent.st.lock().unwrap().acks.remove(message_id) {
                 Some(None) => return SendStatus::Sent,
                 Some(code) => {
                     return SendStatus::Failed {
@@ -1288,16 +1523,16 @@ impl sender::Number for Number {
                 }
                 None => {}
             }
-            let acked = self.0.acked.notified();
+            let acked = agent.acked.notified();
             if tokio::time::timeout_at(deadline, acked).await.is_err() {
                 return SendStatus::Unknown;
             }
         }
     }
 
-    async fn read(&self, chat: &Jid, message_ids: &[String]) -> bool {
-        let Some(client) = self.0.client.get() else {
-            return true;
+    async fn read(&self, on: u64, chat: &Jid, message_ids: &[String]) -> bool {
+        let Some((_, client)) = self.0.on(on) else {
+            return false;
         };
         let ids: Vec<&str> = message_ids.iter().map(String::as_str).collect();
         match client.mark_as_read(chat, None, &ids).await {
@@ -1316,7 +1551,7 @@ impl sender::Number for Number {
 
 /// Where files come from, and where they go.
 struct Sides {
-    agent: Arc<Agent>,
+    device: Arc<Device>,
     inbox: Arc<product::Inbox>,
 }
 
@@ -1328,7 +1563,7 @@ impl files::Sides for Sides {
             ClientDownloadError as E, DownloadLimits, DownloadPolicyError, Downloadable,
         };
         use whatsapp_rust::waproto::whatsapp as wa;
-        let Some(client) = self.agent.client.get() else {
+        let Some(client) = self.device.client() else {
             return Fetched::Later;
         };
         let Ok(message) = wa::Message::decode_from_slice(source) else {
@@ -1441,7 +1676,7 @@ async fn cmd_logout(args: &[String]) {
             json!({"device": pn.device}),
         );
     }
-    let _ = agent.client.set(client.clone());
+    agent.set_client(&client);
     let handle = bot.spawn();
     client.set_auto_reconnect(false);
     if !wait(&agent.connected, Duration::from_secs(30)).await {
@@ -1658,4 +1893,48 @@ fn main() {
     });
     drop(lock);
     std::process::exit(EXIT.load(Ordering::SeqCst));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::transport::{Transport, TransportError, TransportEvent, TransportFactory};
+
+    pub struct NoNetwork;
+
+    #[async_trait::async_trait]
+    impl TransportFactory for NoNetwork {
+        async fn create_transport(
+            &self,
+        ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), TransportError>
+        {
+            Err("no network".into())
+        }
+    }
+
+    /// Windows deletes no file that is still open, so an end would never finish.
+    #[tokio::test]
+    async fn a_device_that_disconnects_lets_go_of_its_session() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-device-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        DIR.set(dir.clone()).unwrap();
+        let journal = Journal::open(Path::new(":memory:")).unwrap();
+        let device = Device {
+            status: watch::Sender::default(),
+            run: mpsc::unbounded_channel().0,
+            journal: Arc::new(Mutex::new(journal)),
+            now: Mutex::default(),
+        };
+        let (agent, bot) = device.build(true).await;
+        install_passkey_surface(&bot.client(), &agent).await;
+        let released = bot.client().store_release();
+        device.start(agent, bot);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(db_path().exists());
+        link::Device::disconnect(&device).await;
+        let soon = Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, released.wait()).await.is_ok());
+        assert!(link::Device::forget(&device).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -71,6 +71,10 @@ watched receipts on Linux, in December 2026. What it showed about the library:
   allowed credentials) and refuses, and `link` exits with code 3. The passkey
   needs a WebAuthn authenticator for WhatsApp's relying party (Android
   Credential Manager, a browser), and a CLI has none.
+- **Unlinking**: the library's `logout()` ends its client for good, and says
+  `LoggedOut` even when WhatsApp did not confirm. When the product asks for it,
+  `run` tries up to 4 times, 30 s, 2 min and 10 min apart, each with a new
+  connection, then ends; its next start goes on.
 - **Logs** are JSON lines with ids, codes, counts and timings only: the number
   masked to its last 4 digits, never the text (only its character count), and
   the library's own lines at WARN and above with JIDs and long digit runs

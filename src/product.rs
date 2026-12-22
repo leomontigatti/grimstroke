@@ -4,6 +4,7 @@
 use crate::contract::{MAX_FILE, Status};
 use crate::files::Put;
 use crate::journal::{Batch, Journal};
+use crate::link;
 use crate::logic::transfer_limit;
 use crate::{error, info, warn};
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -199,7 +200,9 @@ pub struct Wire {
     /// The connection now. What an earlier one asked, and nobody has started on, the
     /// product asks again.
     pub connection: Arc<AtomicU64>,
-    /// Their answers. One lost with the connection is asked for again.
+    /// `link` and `unlink` frames.
+    pub links: mpsc::UnboundedSender<link::Event>,
+    /// Answers to the first two. One lost with the connection is asked for again.
     pub answers: mpsc::UnboundedReceiver<String>,
 }
 
@@ -299,6 +302,15 @@ async fn session(
                     }
                     Some("send" | "read") => {
                         let _ = wire.asked.send((connection, frame));
+                    }
+                    Some("link") => match frame["receive"].as_bool() {
+                        Some(receive) => {
+                            let _ = wire.links.send(link::Event::Link { receive });
+                        }
+                        None => warn("a link without receive", json!({})),
+                    },
+                    Some("unlink") => {
+                        let _ = wire.links.send(link::Event::Unlink);
                     }
                     _ => {}
                 }
@@ -478,6 +490,7 @@ mod tests {
         let wire = Wire {
             asked,
             connection,
+            links: mpsc::unbounded_channel().0,
             answers,
         };
         (wire, asks, answer)
@@ -624,6 +637,32 @@ mod tests {
             socket.send(Message::text(send)).await.unwrap();
             let (connection, frame) = asks.recv().await.unwrap();
             assert_eq!((connection, &frame["type"]), (1, &json!("send")));
+        };
+        tokio::select! {
+            _ = serve(&inbox, statuses, journal(), wire) => panic!("the pairing was not revoked"),
+            _ = test => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn the_product_can_ask_for_a_link_and_its_end() {
+        let (product, inbox) = Product::new().await;
+        let (_status, statuses) = watch::channel(Status::default());
+        let (mut wire, _asks, _answer) = wire();
+        let (links, mut asked) = mpsc::unbounded_channel();
+        wire.links = links;
+        let test = async {
+            let mut socket = product.accept().await;
+            for text in [
+                r#"{"type":"link"}"#,
+                r#"{"type":"link","receive":true}"#,
+                r#"{"type":"unlink"}"#,
+            ] {
+                socket.send(Message::text(text)).await.unwrap();
+            }
+            let link = asked.recv().await.unwrap();
+            assert_eq!(link, link::Event::Link { receive: true });
+            assert_eq!(asked.recv().await.unwrap(), link::Event::Unlink);
         };
         tokio::select! {
             _ = serve(&inbox, statuses, journal(), wire) => panic!("the pairing was not revoked"),

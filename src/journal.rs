@@ -15,14 +15,14 @@ use whatsapp_rust::{HistorySyncKey, HookResult};
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS item (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    json TEXT NOT NULL,
-    source BLOB
+    json TEXT NOT NULL
 );
 -- One row for each message that names a file: when one can no longer fetch it,
 -- another may.
 CREATE TABLE IF NOT EXISTS media (
     copy INTEGER PRIMARY KEY AUTOINCREMENT,
     media_id TEXT NOT NULL,
+    item INTEGER NOT NULL, -- its message: acknowledged once gone from there
     source BLOB NOT NULL,
     mime TEXT NOT NULL,
     history INTEGER NOT NULL,
@@ -58,12 +58,28 @@ const BATCH_ITEMS: i64 = 100;
 /// Leaves room in the 1 MiB frame for what is around the items.
 const BATCH_BYTES: usize = 1_000_000;
 
+/// The files none of whose messages has it fetched.
+const TO_FETCH: &str = "SELECT media_id FROM media GROUP BY media_id HAVING count(file) = 0";
+
+/// The end of a link, on disk so that it goes on after a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The product asked for it, and the phone still has this device.
+    Unlink,
+    /// The phone no longer has it; the product has yet to take everything.
+    Unlinked,
+    /// The same, but the phone ended it.
+    LoggedOut,
+}
+
 pub struct Journal {
     db: Connection,
     /// Told when there is something new to hand over.
     pub added: Arc<Notify>,
     /// Told when there are new files to fetch.
     pub files_added: Arc<Notify>,
+    /// Held by every import under way.
+    pub imports: Arc<()>,
 }
 
 /// A file the product has yet to get, as one message names it.
@@ -71,9 +87,11 @@ pub struct WaitingFile {
     pub copy: i64,
     pub media_id: String,
     pub history: bool,
+    /// Whether the product has its message: only then does it take the file.
+    pub acked: bool,
     pub mime: String,
-    /// Its bytes on this disk: 0 when it is still to be fetched.
-    pub kept: i64,
+    /// Its size on this disk; nothing when it is still to be fetched.
+    pub kept: Option<i64>,
 }
 
 /// The oldest items, as the JSON the product gets.
@@ -95,6 +113,7 @@ impl Journal {
             db,
             added: Arc::default(),
             files_added: Arc::default(),
+            imports: Arc::default(),
         })
     }
 
@@ -115,7 +134,7 @@ impl Journal {
     pub fn set_receive(&self, on: bool) -> Result<()> {
         self.db.execute_batch(
             "DELETE FROM history; DELETE FROM sent;
-             DELETE FROM setting WHERE name = 'history_since';",
+             DELETE FROM setting WHERE name IN ('history_since', 'ending');",
         )?;
         self.db.execute(
             "INSERT OR REPLACE INTO setting VALUES ('receive', ?1)",
@@ -216,6 +235,7 @@ impl Journal {
         write(&tx, entries)?;
         tx.commit()?;
         self.added.notify_one();
+        self.files_added.notify_one();
         Ok(())
     }
 
@@ -243,16 +263,7 @@ impl Journal {
     /// The product has everything up to `seq`. What it takes to fetch a file stays
     /// until the product has the file as well.
     pub fn taken(&mut self, seq: i64) -> Result<()> {
-        let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO media (media_id, source, mime, history)
-             SELECT json_extract(json, '$.media.media_id'), source,
-                    json_extract(json, '$.media.mime'), json_extract(json, '$.history')
-             FROM item WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq",
-            [seq],
-        )?;
-        tx.execute("DELETE FROM item WHERE seq <= ?1", [seq])?;
-        tx.commit()?;
+        self.db.execute("DELETE FROM item WHERE seq <= ?1", [seq])?;
         self.files_added.notify_one();
         Ok(())
     }
@@ -260,8 +271,9 @@ impl Journal {
     pub fn waiting_files(&self) -> Result<Vec<WaitingFile>> {
         self.db
             .prepare_cached(
-                "SELECT copy, media_id, history, mime, coalesce(length(file), 0) FROM media
-                 ORDER BY copy",
+                "SELECT copy, media_id, history, mime, length(file),
+                        NOT EXISTS (SELECT 1 FROM item WHERE seq = media.item)
+                 FROM media ORDER BY copy",
             )?
             .query_map([], |r| {
                 Ok(WaitingFile {
@@ -270,6 +282,7 @@ impl Journal {
                     history: r.get(2)?,
                     mime: r.get(3)?,
                     kept: r.get(4)?,
+                    acked: r.get(5)?,
                 })
             })?
             .collect()
@@ -308,10 +321,7 @@ impl Journal {
             "DELETE FROM media WHERE copy = ?1 OR (?2 AND media_id = ?3)",
             params![file.copy, all, id],
         )?;
-        // One not acknowledged yet counts as well.
-        let query = "SELECT EXISTS (SELECT 1 FROM media WHERE media_id = ?1)
-             OR EXISTS (SELECT 1 FROM item WHERE source IS NOT NULL
-                        AND json_extract(json, '$.media.media_id') = ?1)";
+        let query = "SELECT EXISTS (SELECT 1 FROM media WHERE media_id = ?1)";
         let left: bool = tx.query_row(query, [id], |r| r.get(0))?;
         if !left {
             let media_id = id.clone();
@@ -319,6 +329,64 @@ impl Journal {
         }
         tx.commit()?;
         self.added.notify_one();
+        Ok(())
+    }
+
+    /// How many files are still to be fetched from WhatsApp.
+    pub fn files_to_fetch(&self) -> Result<i64> {
+        let query = format!("SELECT COUNT(*) FROM ({TO_FETCH})");
+        self.db.query_row(&query, [], |r| r.get(0))
+    }
+
+    /// The link is over: what was not fetched never comes.
+    pub fn give_up_files(&mut self) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let ids: Vec<String> = tx
+            .prepare(TO_FETCH)?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for media_id in ids {
+            tx.execute("DELETE FROM media WHERE media_id = ?1", [&media_id])?;
+            let reason = Unavailable::Failed;
+            insert(&tx, &Item::MediaUnavailable { media_id, reason }, None)?;
+        }
+        tx.commit()?;
+        self.added.notify_one();
+        Ok(())
+    }
+
+    /// How far ending this link has come, when it was asked to end or did.
+    pub fn ending(&self) -> Result<Option<Ending>> {
+        let value: Option<String> = self
+            .db
+            .query_row("SELECT value FROM setting WHERE name = 'ending'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(value.map(|value| match value.as_str() {
+            "unlink" => Ending::Unlink,
+            "logged_out" => Ending::LoggedOut,
+            _ => Ending::Unlinked,
+        }))
+    }
+
+    pub fn set_ending(&self, ending: Option<Ending>) -> Result<()> {
+        let value = match ending {
+            None => {
+                let delete = "DELETE FROM setting WHERE name = 'ending'";
+                return self.db.execute(delete, []).map(|_| ());
+            }
+            Some(Ending::Unlink) => "unlink",
+            Some(Ending::Unlinked) => "unlinked",
+            Some(Ending::LoggedOut) => "logged_out",
+        };
+        self.db.execute(
+            "INSERT OR REPLACE INTO setting VALUES ('ending', ?1)",
+            [value],
+        )?;
         Ok(())
     }
 
@@ -362,6 +430,17 @@ impl Journal {
             .collect()
     }
 
+    /// The link is over: a chunk still on its way is no longer taken.
+    pub fn end_history(&self) -> Result<()> {
+        let delete = "DELETE FROM history WHERE notification IS NOT NULL";
+        self.db.execute(delete, []).map(|_| ())
+    }
+
+    /// Whether history is still being written.
+    pub fn importing(&self) -> bool {
+        Arc::strong_count(&self.imports) > 1
+    }
+
     /// How much the product has yet to take: items, and files of those it took.
     pub fn waiting(&self) -> Result<i64> {
         self.db.query_row(
@@ -374,18 +453,20 @@ impl Journal {
 
 /// Writes a history chunk's messages, then settles its notification. Locks for one
 /// chat at a time, so new messages do not wait for the whole chunk. Returns how
-/// many chats could not be read; asking again would bring the same bytes. One
+/// many chats could not be read; asking again would bring the same bytes. Nothing
+/// when the chunk is not waited for: it was settled, or its link is over. One
 /// import runs at a time: a replay and WhatsApp's own delivery can overlap, and the
 /// second must find the notification settled.
 pub fn import_history(
     journal: &Mutex<Journal>,
     key: &HistorySyncKey,
     compressed: &[u8],
-) -> HookResult<usize> {
+) -> HookResult<Option<usize>> {
     static ONE: Mutex<()> = Mutex::new(());
+    let _importing = journal.lock().unwrap().imports.clone();
     let _one = ONE.lock().unwrap();
     if !journal.lock().unwrap().expects_history(key)? {
-        return Ok(0);
+        return Ok(None);
     }
     let mut chats = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
     while let Some(conversation) = chats.next_conversation()? {
@@ -395,7 +476,7 @@ pub fn import_history(
         std::thread::sleep(Duration::from_millis(1));
     }
     journal.lock().unwrap().settle_history(key)?;
-    Ok(chats.skipped_conversations())
+    Ok(Some(chats.skipped_conversations()))
 }
 
 fn write(tx: &Transaction, entries: Vec<Entry>) -> Result<()> {
@@ -421,8 +502,16 @@ fn insert(tx: &Transaction, item: &Item, source: Option<&[u8]>) -> Result<()> {
         );
         return Ok(());
     }
-    tx.prepare_cached("INSERT INTO item (json, source) VALUES (?1, ?2)")?
-        .execute(params![json, source])?;
+    tx.prepare_cached("INSERT INTO item (json) VALUES (?1)")?
+        .execute([&json])?;
+    if let (Some(source), Some(media)) = (source, item.media()) {
+        let history = matches!(item, Item::Message { history: true, .. });
+        tx.prepare_cached(
+            "INSERT INTO media (media_id, item, source, mime, history)
+             VALUES (?1, last_insert_rowid(), ?2, ?3, ?4)",
+        )?
+        .execute(params![media.media_id, source, media.mime, history])?;
+    }
     Ok(())
 }
 
@@ -803,11 +892,12 @@ mod tests {
         assert_eq!(unfinished(), [(key.clone(), b"n".to_vec())]);
         assert_eq!(journal.lock().unwrap().waiting().unwrap(), 0);
 
-        assert_eq!(import_history(&journal, &key, &chunk()).unwrap(), 0);
+        let import = || import_history(&journal, &key, &chunk()).unwrap();
+        assert_eq!(import(), Some(0));
         assert!(unfinished().is_empty());
         // Settled: a second copy of the same chunk adds nothing.
         journal.lock().unwrap().expect_history(&key, b"n").unwrap();
-        import_history(&journal, &key, &chunk()).unwrap();
+        assert_eq!(import(), None);
         let j = journal.into_inner().unwrap();
         // The contact's newest name in the chunk, announced once.
         assert_eq!(items(&j)[0]["name"], "second");
@@ -825,6 +915,16 @@ mod tests {
                 (json!("receipt"), Value::Null, json!("read")),
             ]
         );
+    }
+
+    #[test]
+    fn a_history_chunk_that_comes_after_the_end_is_not_taken() {
+        let journal = Mutex::new(journal());
+        let key = HistorySyncKey::new("c", "s", "i");
+        journal.lock().unwrap().expect_history(&key, b"n").unwrap();
+        journal.lock().unwrap().end_history().unwrap();
+        assert_eq!(import_history(&journal, &key, &chunk()).unwrap(), None);
+        assert_eq!(journal.lock().unwrap().waiting().unwrap(), 0);
     }
 
     #[test]

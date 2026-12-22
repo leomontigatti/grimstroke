@@ -1,9 +1,8 @@
 # The contract between a product and grimstroke
 
 Version 1. Why it exists:
-[ADR-0003](adr/0003-receive-mode-one-reader-at-a-time.md). Built so far: pairing,
-the connection, `status`, the handover, sends, read receipts and files both ways.
-The rest, linking from the product, is what both sides build to.
+[ADR-0003](adr/0003-receive-mode-one-reader-at-a-time.md). grimstroke's side is
+built, and tested against a fake product.
 
 grimstroke opens every connection; the product only answers. There are three
 endpoints, all HTTPS (plain HTTP only to a loopback address, for tests):
@@ -123,9 +122,10 @@ unless `whatsapp` is `unlinked`. After `qr_expired`, a person asks again.
 grimstroke stops sending, downloads the media still to fetch, unlinks the device
 on the phone, finishes the handover and deletes the session, in that order.
 `whatsapp` is `unlinking` until all of it is done, however long WhatsApp or the
-product is away. Changing `receive` is an `unlink`, then a `link`. Ignored while
-`stopped`. A number unlinked on the phone goes through `unlinking` too, but its
-media not yet downloaded is lost, and handed over as `media_unavailable`.
+product is away. History the phone is still sending is not waited for. Changing
+`receive` is an `unlink`, then a `link`. Ignored while `stopped`. A number
+unlinked on the phone goes through `unlinking` too, but its media not yet
+downloaded is lost, and handed over as `media_unavailable`.
 
 ## Handover: from WhatsApp to the product
 
