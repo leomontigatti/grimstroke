@@ -180,6 +180,8 @@ struct State {
     acks: HashMap<String, Option<String>>,
     /// When this connection began, until its offline backlog is done.
     draining: Option<Instant>,
+    /// The backlog was done before the library said it is connected, as it often is.
+    drained: bool,
     connected_at: Option<Instant>,
     /// How long the last connection was up.
     lasted: Duration,
@@ -464,7 +466,11 @@ impl whatsapp_rust::ConnectAdmission for Pace {
             return Duration::ZERO;
         }
         // The library says nothing of some ends, and then tries again at once.
-        let unsaid = self.0.st.lock().unwrap().connected_at.take();
+        let unsaid = {
+            let mut st = self.0.st.lock().unwrap();
+            (st.draining, st.drained) = (None, false);
+            st.connected_at.take()
+        };
         if unsaid.is_some() {
             self.0.cut_off();
         }
@@ -491,7 +497,8 @@ impl EventHandler for Handler {
                 info("connected", json!({"t": a.t()}));
                 {
                     let mut st = a.st.lock().unwrap();
-                    (st.draining, st.connected_at) = (Some(Instant::now()), Some(Instant::now()));
+                    st.draining = (!std::mem::take(&mut st.drained)).then(Instant::now);
+                    st.connected_at = Some(Instant::now());
                 }
                 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
                 let number = CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1;
@@ -538,7 +545,10 @@ impl EventHandler for Handler {
                     "offline backlog done (ignored)",
                     json!({"count": c.count, "t": a.t()}),
                 );
-                a.st.lock().unwrap().draining = None;
+                {
+                    let mut st = a.st.lock().unwrap();
+                    st.drained = st.draining.take().is_none();
+                }
                 a.offline_done.notify_one();
                 if let Some(client) = a.client() {
                     let a = a.clone();
@@ -2175,6 +2185,28 @@ mod tests {
         assert!(gaps[..2].iter().all(|gap| *gap < 60), "{gaps:?}");
         assert!(gaps[2..].iter().all(|gap| *gap >= 15 * 60), "{gaps:?}");
         assert!(told.try_recv().is_err());
+    }
+
+    #[test]
+    fn sends_wait_for_the_backlog_whichever_way_round_it_is_told() {
+        use whatsapp_rust::ConnectAdmission as _;
+        use whatsapp_rust::wacore::types::events::{Connected, OfflineSyncCompleted};
+        let (link, _told) = mpsc::unbounded_channel();
+        let agent = Agent::with(watch::Sender::default(), Some(link));
+        let tell = |event| {
+            Handler(agent.clone()).handle_event(Arc::new(event));
+            agent.st.lock().unwrap().draining.is_some()
+        };
+        let connected = || Event::Connected(Connected::builder().build());
+        let done = || Event::OfflineSyncCompleted(OfflineSyncCompleted::builder().count(1).build());
+        assert_eq!([tell(done()), tell(connected())], [false, false]);
+        Pace(agent.clone()).delay();
+        assert_eq!([tell(connected()), tell(done())], [true, false]);
+        // One that ended in between says nothing of the next.
+        Pace(agent.clone()).delay();
+        tell(done());
+        Pace(agent.clone()).delay();
+        assert!(tell(connected()));
     }
 
     /// The library is between connections, and has not said so.

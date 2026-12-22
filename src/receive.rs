@@ -3,6 +3,7 @@
 //! one-to-one chat maps to nothing.
 
 use crate::contract::{Content, Item, MAX_TEXT_CHARS, Media, MessageRef, ReceiptStatus};
+use std::collections::HashSet;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::proto_helpers::MessageExt;
 use whatsapp_rust::types::events::{DecryptFailMode, Receipt};
@@ -232,20 +233,54 @@ pub fn history(conversation: &wa::Conversation) -> Vec<Entry> {
             history: true,
             source: None,
         });
-        entries.push((origin.at, std::iter::once(entry).chain(outcome).collect()));
+        let edited = edited(&origin, info.push_name.as_deref(), message);
+        entries.push((
+            origin.at,
+            std::iter::once(entry).chain(outcome).collect(),
+            edited,
+        ));
     }
     // Newest first on the wire. The sort is stable, so a tie keeps its order.
     entries.reverse();
-    entries.sort_by_key(|(at, _)| *at);
+    entries.sort_by_key(|(at, ..)| *at);
+    let mut here: HashSet<MessageRef> = entries
+        .iter()
+        .flat_map(|(_, e, _): &(_, Vec<Entry>, _)| e)
+        .filter_map(|e| message_of(e).cloned())
+        .collect();
     let mut entries: Vec<Entry> = entries
         .into_iter()
-        .flat_map(|(_, e): (_, Vec<_>)| e)
+        .flat_map(|(_, e, edited)| {
+            edited
+                .filter(|e| message_of(e).is_some_and(|m| here.insert(m.clone())))
+                .into_iter()
+                .chain(e)
+        })
         .collect();
     // The journal keeps the first name history gives, so give the newest at once.
     if let Some(name) = entries.iter().rev().find_map(|e| e.name.clone()) {
         entries[0].name = Some(name);
     }
     entries
+}
+
+fn message_of(entry: &Entry) -> Option<&MessageRef> {
+    match &entry.item {
+        Item::Message { message, .. } => Some(message),
+        _ => None,
+    }
+}
+
+/// The message an edit in the history is of, as it reads now: the phone keeps the
+/// edit in its place.
+fn edited(origin: &Origin, name: Option<&str>, message: &wa::Message) -> Option<Entry> {
+    let protocol = message.get_base_message().protocol_message.as_option()?;
+    let edited = protocol.edited_message.as_option()?;
+    let origin = Origin {
+        message_id: protocol.key.as_option()?.id.clone()?,
+        ..origin.clone()
+    };
+    Entry::new(&origin, name, edited)
 }
 
 /// What had happened to a message by the time the phone sent it as history.
@@ -696,6 +731,55 @@ mod tests {
             album_message: MessageField::some(Default::default()),
         });
         assert_eq!(wire(false, &album), Value::Null);
+    }
+
+    #[test]
+    fn an_edited_message_of_the_history_comes_with_its_edit() {
+        let row = |id: &str, at, message| {
+            proto!(wa::HistorySyncMsg {
+                message: MessageField::some(proto!(wa::WebMessageInfo {
+                    key: key(id, false),
+                    message: MessageField::some(message),
+                    message_timestamp: Some(at),
+                })),
+            })
+        };
+        let edit = |of: &str| {
+            proto!(wa::Message {
+                protocol_message: MessageField::some(proto!(wa::message::ProtocolMessage {
+                    key: key(of, false),
+                    r#type: Some(wa::message::protocol_message::Type::MESSAGE_EDIT),
+                    edited_message: MessageField::some(wa::Message::text("new".to_string())),
+                })),
+            })
+        };
+        // Newest first, as on the wire.
+        let conversation = proto!(wa::Conversation {
+            id: "123456789@lid".into(),
+            messages: vec![
+                row("C", 4, edit("B")),
+                row("B", 3, wa::Message::text("old".to_string())),
+                row("A2", 2, edit("A")),
+                row("A", 1, edit("A")),
+            ],
+        });
+        let items: Vec<_> = history(&conversation)
+            .iter()
+            .map(|e| {
+                let v = serde_json::to_value(&e.item).unwrap();
+                ["type", "message_id", "text"].map(|k| v[k].as_str().unwrap().to_string())
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ["message", "A", "new"],
+                ["edit", "A", "new"],
+                ["edit", "A", "new"],
+                ["message", "B", "old"],
+                ["edit", "B", "new"],
+            ]
+        );
     }
 
     #[test]
