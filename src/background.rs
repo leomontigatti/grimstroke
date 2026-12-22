@@ -52,6 +52,8 @@ mod windows {
     use super::*;
     use std::os::windows::io::{AsRawHandle as _, RawHandle};
 
+    /// Every user has it; the one below comes with its first value.
+    const PARENT: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion";
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     /// Windows ignores a longer line.
     const MAX_LINE: usize = 260;
@@ -102,7 +104,7 @@ mod windows {
         // `reg` fails alike for a value that is not there and for a refusal.
         let there = reg(&["query", KEY, "/v", name])?;
         if !there {
-            return done(reg(&["query", KEY])?);
+            return done(reg(&["query", PARENT])?);
         }
         done(reg(&["delete", KEY, "/v", name, "/f"])?)
     }

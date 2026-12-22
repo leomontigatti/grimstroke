@@ -31,13 +31,12 @@ fn start_leaves_run_in_the_background() {
     let pid: String = pid.chars().take_while(char::is_ascii_digit).collect();
 
     let until = Instant::now() + Duration::from_secs(20);
-    let mut running = false;
-    while !running && Instant::now() < until {
+    // `run` makes it once it has the lock; asking `status` before would take that.
+    while !dir.join("state/journal.sqlite").exists() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
-        let status = grimstroke(&dir, &["status"]);
-        running = String::from_utf8_lossy(&status.stderr).contains("another grimstroke")
-            || String::from_utf8_lossy(&status.stdout).contains("another grimstroke");
     }
+    let status = grimstroke(&dir, &["status"]);
+    let running = format!("{status:?}").contains("another grimstroke");
     let log = std::fs::read_to_string(dir.join("state/agent.log")).unwrap_or_default();
     let end = if cfg!(windows) {
         Command::new("taskkill").args(["/PID", &pid, "/F"]).output()

@@ -77,7 +77,8 @@ fn emit(level: &str, msg: &str, fields: Value) {
         obj.extend(m);
     }
     let line = Value::Object(obj).to_string();
-    println!("{line}");
+    // A reader that has gone is no reason to end.
+    let _ = writeln!(std::io::stdout(), "{line}");
     if let Some(m) = LOGFILE.get()
         && let Ok(mut g) = m.lock()
         && let Some(f) = g.as_mut()
@@ -1862,7 +1863,7 @@ fn main() {
             std::process::exit(EXIT.load(Ordering::SeqCst));
         }
         // Nobody would hear a background `run` say so.
-        "start" | "autostart" if !dir().is_dir() => {
+        "start" | "autostart" if !dir().is_dir() && args != ["off"] => {
             fatal("the directory of --dir is not there", json!({}))
         }
         "start" if args.is_empty() => {
