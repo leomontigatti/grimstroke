@@ -1,8 +1,8 @@
 # grimstroke
 
-The domain vocabulary of a send-only WhatsApp linked device. Each entry is the
-canonical identifier, the name to use in code; a spoken term is a phrase used
-in conversation that no identifier carries. Code and users both read English.
+The domain vocabulary of a WhatsApp linked device that sends a product's replies
+and can hand it the number's messages. Each entry is the identifier to use in
+code; a spoken term is a phrase no identifier carries.
 
 ## Sending
 
@@ -13,9 +13,8 @@ phone.
 _Avoid_: pair, register, connect, companion
 
 **`message_id`**
-The raw WhatsApp id grimstroke picks for a reply before sending it
-(`generate_message_id`). The echo's `wamid` carries it, which is how a reply
-is matched to its echo.
+The raw WhatsApp id of a reply, picked before it is sent. In coexistence the
+echo's `wamid` carries it, which is how a reply is matched to its echo.
 _Avoid_: wamid, chosen id
 
 **`wamid`**
@@ -35,7 +34,8 @@ _Avoid_: ban, pause, halt, block
 
 **Send agent** _(spoken term)_
 grimstroke itself: the program on the office computer that holds the `link`
-and sends the product's manual replies.
+and sends the product's manual replies. The two speak the
+[contract](docs/contract.md).
 _Avoid_: bot, client, connector
 
 **Echo** _(spoken term)_
@@ -45,8 +45,8 @@ reply, its `wamid` carries our `message_id`.
 
 **Official channel** _(spoken term)_
 The Meta-verified Tech Provider app that runs coexistence and the Cloud API
-for the product. grimstroke never names it (ADR-0002); it receives the echo of
-every `message_id` grimstroke sends.
+for a product that has one. grimstroke never names it (ADR-0002); in coexistence
+it receives the echo of every `message_id` grimstroke sends.
 _Avoid_: the provider's name
 
 **Product** _(spoken term)_

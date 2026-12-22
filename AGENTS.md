@@ -1,7 +1,8 @@
 # grimstroke: guide for coding agents
 
-grimstroke is a send-only WhatsApp linked device in Rust, on whatsapp-rust
-([README.md](README.md)). It is an unofficial client: a careless change can get
+grimstroke is a WhatsApp linked device in Rust, on whatsapp-rust, that sends a
+product's replies and can hand it the number's messages
+([README.md](README.md), [the contract](docs/contract.md)). It is an unofficial client: a careless change can get
 a business's number restricted or banned.
 
 The skills, agent briefs and shared hooks are the shared workflow in

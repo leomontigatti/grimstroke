@@ -138,8 +138,9 @@ copied into grimstroke.
   cannot send through the number. Single instance: a lock on Unix and its
   equivalent on Windows (`server/accept.rs`).
 - **One SQLite store**, owned by the daemon. whatsapp-rust's `SqliteStore`
-  holds keys and sessions; the outbound queue is a separate table or file of
-  the same process.
+  holds keys and sessions; what is still to hand over, and the record of what was
+  sent, are separate tables or a file of the same process. The outbound queue is
+  the product's ([contract](contract.md#sends-from-the-product-to-whatsapp)).
 - **Signing**: oxidezap ships unsigned and documents the SmartScreen and
   Gatekeeper prompts; Velo's `packaging/windows/SIGNING.md` is the useful read.
   Smart App Control on Windows 11 blocks unsigned apps every time. A
@@ -185,8 +186,10 @@ In the agent:
 5. Space sends per number and queue bursts. (medium; thresholds are folklore)
 6. Exactly one live connection per session; capped backoff; few re-links per
    day. (medium)
-7. Stay offline (no "online" presence), ignore groups, status, broadcasts and
-   channels, and never act on history or the offline backlog. (medium)
+7. Stay offline (no "online" presence), and ignore groups, status, broadcasts
+   and channels. In receive mode, history and the offline backlog are handed
+   over to be read ([ADR-0003](adr/0003-receive-mode-one-reader-at-a-time.md));
+   never send because of them. (medium)
 8. Keep per-number health counts (codes only) and pause on anything abnormal.
    (medium)
 
