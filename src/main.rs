@@ -221,10 +221,15 @@ impl Agent {
             n.notify_one();
         }
     }
+    /// Nothing replaces a stop: only a person ends it.
     fn set_whatsapp(&self, whatsapp: WhatsApp, reason: Option<&str>) {
-        self.status.send_modify(|s| {
-            s.whatsapp = whatsapp;
-            s.reason = reason.map(Into::into);
+        self.status.send_if_modified(|s| {
+            let free = s.whatsapp != WhatsApp::Stopped;
+            if free {
+                s.whatsapp = whatsapp;
+                s.reason = reason.map(Into::into);
+            }
+            free
         });
     }
     /// Journals what the library's hooks do not cover: it does not hold back
@@ -313,6 +318,15 @@ async fn finish_history(client: &Arc<Client>, agent: &Agent) {
                 json!({"err": redact(&e.to_string())}),
             );
         }
+    }
+    // A chunk fetched again brought its old progress, and no later one clears it.
+    if let Ok(true) = journal
+        .lock()
+        .unwrap()
+        .unfinished_history()
+        .map(|u| u.is_empty())
+    {
+        agent.status.send_modify(|s| s.history_progress = None);
     }
 }
 
@@ -450,6 +464,10 @@ impl EventHandler for Handler {
                         "connect_failure",
                         json!({"reason": format!("{:?}", c.reason)}),
                     );
+                }
+                // The library gives up here, and no `Disconnected` follows.
+                if !c.reason.should_reconnect() {
+                    a.no_reconnect();
                 }
             }
             Event::ReachoutTimelockUpdate(u) => {
@@ -620,21 +638,32 @@ fn journal_exists() -> bool {
     !matches!(journal_path().try_exists(), Ok(false))
 }
 
+fn open_journal() -> rusqlite::Result<Option<Journal>> {
+    journal_exists()
+        .then(|| Journal::open(&journal_path()))
+        .transpose()
+}
+
 /// The journal, when this number was linked with receive on. A journal that cannot
 /// be read is an error, since going on could lose what WhatsApp holds for it.
 fn receiving() -> rusqlite::Result<Option<Journal>> {
-    if !journal_exists() {
-        return Ok(None);
+    match open_journal()? {
+        Some(journal) if journal.receive()? => Ok(Some(journal)),
+        _ => Ok(None),
     }
-    let journal = Journal::open(&journal_path())?;
-    Ok(journal.receive()?.then_some(journal))
 }
 
-fn receiving_or_exit() -> Option<Journal> {
-    receiving().unwrap_or_else(|e| fatal("open journal", json!({"err": sqlite_code(&e)})))
+fn journal_or_exit(journal: rusqlite::Result<Option<Journal>>) -> Option<Arc<Mutex<Journal>>> {
+    journal
+        .unwrap_or_else(|e| fatal("open journal", json!({"err": sqlite_code(&e)})))
+        .map(|journal| Arc::new(Mutex::new(journal)))
 }
 
-async fn build(agent: &Arc<Agent>, pair_code: Option<String>, receiving: Option<Journal>) -> Bot {
+async fn build(
+    agent: &Arc<Agent>,
+    pair_code: Option<String>,
+    receiving: Option<Arc<Mutex<Journal>>>,
+) -> Bot {
     let store = SqliteStore::open(db_path().to_str().expect("utf8 path"))
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
@@ -656,7 +685,6 @@ async fn build(agent: &Arc<Agent>, pair_code: Option<String>, receiving: Option<
         .with_presence_policy(PresencePolicy::Manual)
         .with_event_handler(Handler(agent.clone()));
     if let Some(journal) = receiving {
-        let journal = Arc::new(Mutex::new(journal));
         let _ = agent.journal.set(journal.clone());
         let status = agent.status.clone();
         let receiver = Arc::new(Receiver { journal, status });
@@ -743,7 +771,7 @@ async fn cmd_link(args: &[String]) {
             .unwrap_or_else(|e| fatal("write journal", json!({"err": sqlite_code(&e)})));
     }
     let agent = Agent::new();
-    let bot = build(&agent, code, receiving_or_exit()).await;
+    let bot = build(&agent, code, journal_or_exit(receiving())).await;
     let client = bot.client();
     let _ = agent.client.set(client.clone());
     install_passkey_surface(&client, &agent).await;
@@ -818,7 +846,7 @@ async fn cmd_send(args: &[String]) {
     }
 
     let agent = Agent::new();
-    let bot = build(&agent, None, receiving_or_exit()).await;
+    let bot = build(&agent, None, journal_or_exit(receiving())).await;
     let client = bot.client();
     let Some(own) = client.pn() else {
         fatal("not linked; run link first", json!({}))
@@ -925,9 +953,15 @@ async fn cmd_pair(args: &[String]) {
         .await
         .expect("pairing does not panic")
         .unwrap_or_else(|e| fatal("not paired", json!({"why": format!("{e:?}")})));
+    // On disk before anything is deleted: a full disk then costs nothing.
+    let unwritten = |e: std::io::Error| -> ! {
+        fatal("write pairing", json!({"err": format!("{:?}", e.kind())}))
+    };
+    let staged = inbox.stage(&inbox_path()).unwrap_or_else(|e| unwritten(e));
     // What was read for one inbox never reaches another.
     if paired.is_some_and(|old| old.url != inbox.url) {
         if db_path().exists() {
+            let _ = std::fs::remove_file(staged);
             fatal(
                 "this is another inbox: run logout first, then pair with a new code",
                 json!({}),
@@ -936,6 +970,7 @@ async fn cmd_pair(args: &[String]) {
         if journal_exists() {
             let waiting = Journal::open(&journal_path()).and_then(|j| j.waiting());
             if !replace && !matches!(waiting, Ok(0)) {
+                let _ = std::fs::remove_file(staged);
                 fatal(
                     "this is another inbox, and the last one has not taken everything; to delete that, pair --replace with a new code",
                     json!({"to_hand_over": waiting.ok()}),
@@ -946,9 +981,7 @@ async fn cmd_pair(args: &[String]) {
             });
         }
     }
-    inbox
-        .save(&inbox_path())
-        .unwrap_or_else(|e| fatal("write pairing", json!({"err": format!("{:?}", e.kind())})));
+    std::fs::rename(staged, inbox_path()).unwrap_or_else(|e| unwritten(e));
     info("paired", json!({}));
 }
 
@@ -967,14 +1000,21 @@ async fn cmd_run(args: &[String]) {
     // A stop outlives the process, until a person deletes its file.
     let stop = read_stop().map(|marker| stop_reason(&marker));
     let mut whatsapp = None;
+    // What an earlier link left is this inbox's too, linked now or not.
+    let journal = journal_or_exit(open_journal());
     if db_path().exists() {
-        let bot = build(&agent, None, receiving_or_exit()).await;
+        let receive = journal.as_ref().is_some_and(|journal| {
+            let on = journal.lock().unwrap().receive();
+            on.unwrap_or_else(|e| fatal("read journal", json!({"err": sqlite_code(&e)})))
+        });
+        let receiving = journal.clone().filter(|_| receive);
+        let bot = build(&agent, None, receiving).await;
         let client = bot.client();
         if let Some(pn) = client.pn() {
             agent.status.send_modify(|s| {
                 s.whatsapp = WhatsApp::Connecting;
                 s.link_id = Some(link_id(&client));
-                s.receive = Some(agent.journal.get().is_some());
+                s.receive = Some(receive);
                 s.phone = Some(pn.user.to_string());
             });
             if stop.is_none() {
@@ -990,9 +1030,11 @@ async fn cmd_run(args: &[String]) {
         );
         agent.set_whatsapp(WhatsApp::Stopped, Some(&reason));
     }
-    let journal = agent.journal.get().cloned();
     let serving = product::serve(&inbox, agent.status.subscribe(), journal);
-    tokio::pin!(serving);
+    // One listener for the whole loop: a new one each turn would miss a Ctrl-C that
+    // comes during a shutdown below.
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(serving, ctrl_c);
     loop {
         tokio::select! {
             () = &mut serving => {
@@ -1000,7 +1042,7 @@ async fn cmd_run(args: &[String]) {
                 EXIT.store(EXIT_ERR, Ordering::SeqCst);
                 break;
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut ctrl_c => {
                 info("stopping", json!({}));
                 break;
             }
@@ -1055,6 +1097,7 @@ async fn cmd_logout(args: &[String]) {
         );
         None
     });
+    let journal = journal.map(|journal| Arc::new(Mutex::new(journal)));
     let bot = build(&agent, None, journal).await;
     let client = bot.client();
     let Some(pn) = client.pn() else {
@@ -1108,18 +1151,23 @@ async fn cmd_status() {
         warn("stop marker present", json!({"reason": r}));
     }
     let paired = inbox_path().exists();
+    // Null when the journal cannot say.
+    let (receive, waiting) = match open_journal() {
+        Ok(Some(journal)) => (journal.receive().ok(), journal.waiting().ok()),
+        Ok(None) => (Some(false), Some(0)),
+        Err(e) => {
+            warn("journal not readable", json!({"err": sqlite_code(&e)}));
+            (None, None)
+        }
+    };
     if !db_path().exists() {
-        return info("status", json!({"linked": false, "paired": paired}));
+        return info(
+            "status",
+            json!({"linked": false, "to_hand_over": waiting, "paired": paired}),
+        );
     }
     // Opens the store only; no connection.
     let agent = Agent::new();
-    let journal = receiving();
-    if let Err(e) = &journal {
-        warn("journal not readable", json!({"err": sqlite_code(e)}));
-    }
-    // Null when the journal cannot say.
-    let receive = journal.as_ref().ok().map(Option::is_some);
-    let waiting = journal.ok().flatten().and_then(|j| j.waiting().ok());
     let bot = build(&agent, None, None).await;
     let client = bot.client();
     let pn = client.pn();

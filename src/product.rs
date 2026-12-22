@@ -2,14 +2,14 @@
 //! product only answers.
 
 use crate::contract::Status;
-use crate::journal::Journal;
+use crate::journal::{Batch, Journal};
 use crate::{error, info, warn};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
@@ -54,8 +54,9 @@ impl Inbox {
         }
     }
 
-    /// Replaces the file whole: a crash leaves the old one or the new one.
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    /// Writes it beside `path`, to be renamed over it: a crash leaves the old one or
+    /// the new one, whole.
+    pub fn stage(&self, path: &Path) -> std::io::Result<PathBuf> {
         let new = path.with_extension("new");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -64,7 +65,7 @@ impl Inbox {
         let mut file = options.open(&new)?;
         file.write_all(&serde_json::to_vec(self)?)?;
         file.sync_all()?;
-        std::fs::rename(new, path)
+        Ok(new)
     }
 }
 
@@ -201,22 +202,11 @@ async fn session(
     loop {
         // `status` goes first on every connection, so nothing else waits on it.
         let told = status.has_changed().is_ok_and(|changed| !changed);
-        if told && unanswered.is_none() {
-            match journal.map(|j| j.lock().unwrap().batch()) {
-                Some(Err(e)) => return journal_failed(&e),
-                Some(Ok(Some(batch))) => {
-                    let items = batch.items.join(",");
-                    let frame = format!(
-                        r#"{{"type":"handover","seq":{},"items":[{items}]}}"#,
-                        batch.seq
-                    );
-                    if let Err(end) = send(&mut socket, frame).await {
-                        return end;
-                    }
-                    unanswered = Some(batch.seq);
-                }
-                Some(Ok(None)) | None => {}
-            }
+        if let (true, None, Some(journal)) = (told, unanswered, journal) {
+            unanswered = match hand_over(&mut socket, journal).await {
+                Ok(seq) => seq,
+                Err(end) => return end,
+            };
         }
         let frame = tokio::select! {
             Ok(()) = status.changed() => {
@@ -255,6 +245,18 @@ async fn session(
             return end;
         }
     }
+}
+
+/// Sends the next batch, if any, and returns the `seq` to wait for.
+async fn hand_over(socket: &mut Socket, journal: &Mutex<Journal>) -> Result<Option<i64>, End> {
+    let batch = journal.lock().unwrap().batch();
+    let Some(Batch { seq, items }) = batch.map_err(|e| journal_failed(&e))? else {
+        return Ok(None);
+    };
+    let items = items.join(",");
+    let frame = format!(r#"{{"type":"handover","seq":{seq},"items":[{items}]}}"#);
+    send(socket, frame).await?;
+    Ok(Some(seq))
 }
 
 type Socket =
@@ -422,7 +424,9 @@ mod tests {
         let pairing = tokio::task::spawn_blocking(move || pair(&address, "K7QM-2XWD"));
         let request = product.answer(answer).await;
         assert!(request.starts_with("POST /pair "), "{request}");
-        assert!(request.ends_with(r#"{"code":"K7QM-2XWD","contract":1}"#));
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body, json!({"contract": 1, "code": "K7QM-2XWD"}));
         pairing.await.unwrap()
     }
 

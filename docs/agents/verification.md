@@ -80,8 +80,8 @@ the same directory while one holds the lock refuses.
 Paths: `src/receive.rs`, `src/journal.rs`, `src/main.rs` (`Receiver`,
 `finish_history`).
 
-Offline, `status` shows `"receive"` and `"to_hand_over"`, the count waiting in
-`journal.sqlite`. The rest is the owner's run: after `link --receive`, a message
+Offline, `status` shows `"receive"` and `"to_hand_over"`, the items and files
+waiting in `journal.sqlite`, after a `logout` too. The rest is the owner's run: after `link --receive`, a message
 to the number raises the count on the next connected command, and a group message
 does not. The journal holds customers' messages: never quote or commit it.
 

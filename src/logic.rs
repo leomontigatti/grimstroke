@@ -46,12 +46,15 @@ pub fn typing_duration(text: &str, r: f64) -> Duration {
 
 // ---------- stop-on-error codes ----------
 
-/// The signal a stop marker records.
+/// The signal a stop marker records. A person can edit the file, and this is logged:
+/// anything but a signal's name reads as unknown.
 pub fn stop_reason(marker: &str) -> String {
     let reason = serde_json::from_str::<serde_json::Value>(marker)
         .ok()
         .and_then(|m| Some(m["reason"].as_str()?.to_string()));
-    reason.unwrap_or_else(|| "unknown".into())
+    reason
+        .filter(|r| r.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 /// Nack codes after which the agent stops using the number.
@@ -226,6 +229,17 @@ pub fn decode_wamid(w: &str) -> R<Wamid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_marker_only_gives_a_signals_name() {
+        assert_eq!(
+            stop_reason(r#"{"reason": "temporary_ban"}"#),
+            "temporary_ban"
+        );
+        for other in ["", "{}", r#"{"reason": "call 5491112345678"}"#] {
+            assert_eq!(stop_reason(other), "unknown", "{other}");
+        }
+    }
 
     #[test]
     fn phone() {

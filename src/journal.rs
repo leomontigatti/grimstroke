@@ -172,9 +172,13 @@ impl Journal {
             .collect()
     }
 
+    /// How much the product has yet to take: items, and files of those it took.
     pub fn waiting(&self) -> Result<i64> {
-        self.db
-            .query_row("SELECT COUNT(*) FROM item", [], |r| r.get(0))
+        self.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM item) + (SELECT COUNT(*) FROM media)",
+            [],
+            |r| r.get(0),
+        )
     }
 }
 
@@ -218,6 +222,15 @@ fn write(tx: &Transaction, entries: Vec<Entry>) -> Result<()> {
 
 fn insert(tx: &Transaction, item: &Item, source: Option<&[u8]>) -> Result<()> {
     let json = serde_json::to_string(item).expect("items are plain data");
+    // No honest item comes near this, and one that never fits a frame would hold up
+    // everything after it for good.
+    if json.len() > BATCH_BYTES {
+        crate::warn(
+            "item too big to hand over; dropped",
+            serde_json::json!({"bytes": json.len()}),
+        );
+        return Ok(());
+    }
     tx.prepare_cached("INSERT INTO item (json, source) VALUES (?1, ?2)")?
         .execute(params![json, source])?;
     Ok(())
@@ -447,7 +460,17 @@ mod tests {
     }
 
     #[test]
-    fn a_file_can_still_be_fetched_after_its_message_is_taken() {
+    fn an_item_too_big_for_a_frame_does_not_hold_up_the_rest() {
+        let mut j = journal();
+        let big = entry(Some("1"), None, &"A".repeat(2 * BATCH_BYTES));
+        j.record(vec![big, entry(Some("1"), None, "B")]).unwrap();
+        let batch = j.batch().unwrap().unwrap();
+        assert_eq!(batch.items.len(), 2); // the chat and B
+        assert!(batch.items[1].contains("\"B\""));
+    }
+
+    #[test]
+    fn a_file_still_waits_after_its_message_is_taken() {
         let mut j = journal();
         let mut photo = entry(Some("1"), None, "A");
         photo.source = Some(b"where".to_vec());
@@ -466,10 +489,7 @@ mod tests {
         j.record(vec![photo]).unwrap();
         let seq = j.batch().unwrap().unwrap().seq;
         j.taken(seq).unwrap();
-        let kept: (String, Vec<u8>) =
-            j.db.query_row("SELECT * FROM media", [], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap();
-        assert_eq!(kept, ("9f86".into(), b"where".to_vec()));
+        assert_eq!((j.batch().unwrap(), j.waiting().unwrap()), (None, 1));
     }
 
     #[test]

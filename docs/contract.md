@@ -99,7 +99,7 @@ always the whole state, so the latest one replaces the others.
   null. `link_id` is an opaque string, new for every link. Another `phone` than
   last time is another number: replies queued for the first never go to it.
 - **`history_progress`** goes from 0 to 100 while history arrives after linking,
-  as the phone reports it; null when there is none.
+  as the phone reports it; null when there is none, or it is over.
 
 With no connection at all, the computer is off or offline: the product says
 messages are late and replies are waiting.
