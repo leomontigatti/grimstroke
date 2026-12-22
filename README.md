@@ -154,7 +154,9 @@ Later, set both variables of step 3 again in the new window, then:
 
 - **To end it**: `taskkill /IM grimstroke.exe /F`, which ends every grimstroke on the
   computer. What is on disk survives that.
-- **To update it**: do step 1 again, end it, replace `grimstroke.exe`, and run `& $g --dir $d start`.
+- **To update it**: delete the two files of the last download, or the browser saves the new
+  ones under other names and step 1 checks the old. Do step 1 again, end grimstroke,
+  copy the new `grimstroke.exe` over the installed one, and run `& $g --dir $d start`.
 - **To remove it**: unlink the number from the product and wait until it says so, run
   `& $g --dir $d autostart off`, end it, and delete both folders. After a stop signal
   it no longer unlinks: remove the device on the phone, under Linked devices, instead.
