@@ -62,7 +62,8 @@ watched receipts on Linux, in December 2026. What it showed about the library:
   stream-replaced, client-outdated or a stop signal.
 - **Stop signals**: a NACK 463 or 475 on our message, `TemporaryBan`,
   `ConnectFailure` 402/403/406, an active `ReachoutTimelockUpdate`, or a
-  ban-type `LoggedOut`. Each writes `stop.json` and exits with code 4.
+  ban-type `LoggedOut`. Each writes `stop.json` and exits with code 4. If it cannot be
+  written, `stop.spare`, made before connecting, takes its name.
   `run` drops WhatsApp and stays with the product, to tell it, until it is ended.
 - **One client**: an exclusive `std::fs::File::try_lock` on `agent.lock`, which
   works on Windows too, where `flock` does not exist.

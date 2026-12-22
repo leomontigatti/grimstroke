@@ -96,8 +96,8 @@ cargo run -- start                        # the same, in the background without 
 cargo run -- logout                       # unlink and delete the session
 ```
 
-`--dir <path>` sets where the session, the journal, the pairing, `agent.log`, `agent.lock` and
-`stop.json` live (default: the current directory). Exit codes: 0 ok, 1 error, 2 usage,
+`--dir <path>` sets where the session, the journal, the pairing, `agent.log`, `agent.lock`,
+`stop.json` and its `stop.spare` live (default: the current directory). Exit codes: 0 ok, 1 error, 2 usage,
 3 passkey required, 4 stop (an enforcement signal; `stop.json` written, later
 connects refused).
 
@@ -122,7 +122,14 @@ computer with Smart App Control on refuses it.
    $d = "$env:LOCALAPPDATA\grimstroke"
    ```
 
-4. Pair it with the code the product shows: `& $g --dir $d pair <address> <code>`.
+4. Pair it with the address and the code the product shows:
+
+   ```powershell
+   $address = "https://inbox.example"
+   $code = "the code"
+   & $g --dir $d pair $address $code
+   ```
+
 5. `& $g --dir $d autostart on` starts it at each sign-in, and `& $g --dir $d start`
    starts it now. The number is then linked from the product, by scanning its QR.
 
@@ -131,10 +138,12 @@ look whether Task Manager's list of startup apps has it disabled.
 
 Later, set both variables of step 3 again in the new window, then:
 
-- **To end it**: `taskkill /IM grimstroke.exe /F`. What is on disk survives that.
+- **To end it**: `taskkill /IM grimstroke.exe /F`, which ends every grimstroke on the
+  computer. What is on disk survives that.
 - **To update it**: end it, replace `grimstroke.exe`, and run `& $g --dir $d start`.
 - **To remove it**: unlink the number from the product and wait until it says so, run
-  `& $g --dir $d autostart off`, end it, and delete both folders.
+  `& $g --dir $d autostart off`, end it, and delete both folders. After a stop signal
+  it no longer unlinks: remove the device on the phone, under Linked devices, instead.
 
 ## Decisions
 

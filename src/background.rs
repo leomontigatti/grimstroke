@@ -17,7 +17,7 @@ pub fn start(dir: &Path) -> io::Result<u32> {
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::os::windows::process::CommandExt::creation_flags(&mut run, CREATE_NO_WINDOW);
-        windows::keep_own_handles();
+        windows::share_no_std_handle();
     }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut run, 0);
@@ -26,7 +26,7 @@ pub fn start(dir: &Path) -> io::Result<u32> {
 
 /// What Windows runs at sign-in.
 #[cfg(any(windows, test))]
-fn line(exe: &str, dir: &str) -> String {
+fn sign_in_line(exe: &str, dir: &str) -> String {
     // A backslash before the closing quote would escape it.
     let end = if dir.ends_with('\\') { "\\" } else { "" };
     format!(r#""{exe}" --dir "{dir}{end}" start"#)
@@ -64,7 +64,7 @@ mod windows {
 
     /// A child gets every handle that can be inherited, so whoever reads this
     /// process's output would wait for as long as the child lives.
-    pub fn keep_own_handles() {
+    pub fn share_no_std_handle() {
         const HANDLE_FLAG_INHERIT: u32 = 1;
         for handle in [
             io::stdin().as_raw_handle(),
@@ -76,14 +76,16 @@ mod windows {
         }
     }
 
-    fn reg(args: &[&str]) -> Result<bool, String> {
+    /// What it printed; nothing when it failed, for whatever reason.
+    fn reg(args: &[&str]) -> Result<Option<String>, String> {
         let done = Command::new("reg").args(args).stdin(Stdio::null()).output();
-        done.map(|done| done.status.success())
-            .map_err(|e| format!("reg: {:?}", e.kind()))
+        let done = done.map_err(|e| format!("reg: {:?}", e.kind()))?;
+        let printed = String::from_utf8_lossy(&done.stdout).into_owned();
+        Ok(done.status.success().then_some(printed))
     }
 
-    fn done(done: bool) -> Result<(), String> {
-        done.then_some(()).ok_or("Windows refused it".into())
+    fn accepted(printed: Option<String>) -> Result<(), String> {
+        printed.map(|_| ()).ok_or("Windows refused it".into())
     }
 
     pub fn add(name: &str, dir: &Path) -> Result<(), String> {
@@ -91,22 +93,28 @@ mod windows {
         let (Some(exe), Some(dir)) = (exe.to_str(), dir.to_str()) else {
             return Err("the path is not plain text".into());
         };
-        let line = line(exe, dir);
+        let line = sign_in_line(exe, dir);
         if line.encode_utf16().count() > MAX_LINE {
             return Err("the paths are too long for Windows; use shorter folders".into());
         }
-        done(reg(&[
+        accepted(reg(&[
             "add", KEY, "/v", name, "/t", "REG_SZ", "/d", &line, "/f",
         ])?)
     }
 
     pub fn delete(name: &str) -> Result<(), String> {
-        // `reg` fails alike for a value that is not there and for a refusal.
-        let there = reg(&["query", KEY, "/v", name])?;
-        if !there {
-            return done(reg(&["query", PARENT])?);
+        if reg(&["query", KEY, "/v", name])?.is_some() {
+            return accepted(reg(&["delete", KEY, "/v", name, "/f"])?);
         }
-        done(reg(&["delete", KEY, "/v", name, "/f"])?)
+        // `reg` fails alike for a value that is not there and for a refusal.
+        let keys = reg(&["query", PARENT])?.ok_or("Windows refused it")?;
+        let has_run = keys
+            .lines()
+            .any(|key| key.trim().to_lowercase().ends_with(r"\currentversion\run"));
+        if has_run {
+            return accepted(reg(&["query", KEY])?);
+        }
+        Ok(())
     }
 }
 
@@ -117,10 +125,13 @@ mod tests {
     #[test]
     fn the_line_quotes_spaces_and_doubles_a_closing_backslash() {
         assert_eq!(
-            line(r"C:\My Apps\grimstroke.exe", r"C:\My State"),
+            sign_in_line(r"C:\My Apps\grimstroke.exe", r"C:\My State"),
             r#""C:\My Apps\grimstroke.exe" --dir "C:\My State" start"#
         );
-        assert_eq!(line("g.exe", r"D:\"), r#""g.exe" --dir "D:\\" start"#);
+        assert_eq!(
+            sign_in_line("g.exe", r"D:\"),
+            r#""g.exe" --dir "D:\\" start"#
+        );
     }
 
     #[cfg(windows)]

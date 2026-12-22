@@ -86,6 +86,14 @@ fn emit(level: &str, msg: &str, fields: Value) {
         let _ = writeln!(f, "{line}");
     }
 }
+fn logging() -> bool {
+    LOGFILE.get().is_some_and(|f| f.lock().unwrap().is_some())
+}
+/// Without the directories: they are those of the computer that built this.
+fn place(at: &std::panic::Location) -> String {
+    let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
+    format!("{file}:{}", at.line())
+}
 fn info(msg: &str, f: Value) {
     emit("INFO", msg, f)
 }
@@ -134,8 +142,33 @@ fn stop_path() -> PathBuf {
 }
 /// The signal that stopped the agent, until a person deletes the file.
 fn read_stop() -> Option<String> {
-    let marker = std::fs::read_to_string(stop_path()).ok()?;
-    Some(stop_reason(&marker))
+    read_marker(dir())
+}
+fn read_marker(dir: &Path) -> Option<String> {
+    match std::fs::read_to_string(dir.join("stop.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // One that cannot be read is still there.
+        marker => Some(stop_reason(&marker.unwrap_or_default())),
+    }
+}
+/// Made before connecting: turning it into the marker takes no room on the disk.
+fn make_spare_marker(dir: &Path) {
+    let spare = dir.join("stop.spare");
+    if !spare.exists() {
+        let _ = std::fs::write(spare, "{}\n");
+    }
+}
+fn write_marker(dir: &Path, body: &str) {
+    let marker = dir.join("stop.json");
+    let Err(e) = std::fs::write(&marker, body) else {
+        return;
+    };
+    // Without a marker the next start would connect.
+    let spare = std::fs::rename(dir.join("stop.spare"), marker).is_ok();
+    error(
+        "stop marker not written",
+        json!({"err": format!("{:?}", e.kind()), "spare_used": spare}),
+    );
 }
 
 // ---------- shared agent state + event handler ----------
@@ -232,7 +265,7 @@ impl Agent {
             return;
         }
         let body = json!({"at": chrono::Utc::now().to_rfc3339(), "reason": reason, "detail": f});
-        let _ = std::fs::write(stop_path(), format!("{body}\n"));
+        write_marker(dir(), &format!("{body}\n"));
         error(
             "STOP: enforcement signal, stopping and refusing further connects",
             json!({"reason": reason, "detail": f}),
@@ -805,6 +838,7 @@ async fn build(
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
     make_private();
+    make_spare_marker(dir());
     // Anti-ban: library default DeviceProps (os "rust", platform UNKNOWN),
     // i.e. no with_device_props. Never announce "available" (default policy is
     // Automatic = available on connect). With receive off, don't process history.
@@ -1850,10 +1884,7 @@ fn main() {
     log::set_max_level(log::LevelFilter::Warn);
     // In the background nothing else would show it. Its text can hold anything.
     std::panic::set_hook(Box::new(|panic| {
-        error(
-            "panic",
-            json!({"at": panic.location().map(|l| l.to_string())}),
-        );
+        error("panic", json!({"at": panic.location().map(place)}));
     }));
 
     let cmd = args.remove(0);
@@ -1863,9 +1894,10 @@ fn main() {
             std::process::exit(EXIT.load(Ordering::SeqCst));
         }
         // Nobody would hear a background `run` say so.
-        "start" | "autostart" if !dir().is_dir() && args != ["off"] => {
-            fatal("the directory of --dir is not there", json!({}))
-        }
+        "start" | "autostart" if !logging() && args != ["off"] => fatal(
+            "agent.log cannot be written in the directory of --dir",
+            json!({}),
+        ),
         "start" if args.is_empty() => {
             // `run` takes the lock itself.
             let pid = background::start(dir())
@@ -1944,6 +1976,30 @@ mod tests {
         {
             Err("no network".into())
         }
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_read_still_stops() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_marker(&dir), None);
+        std::fs::write(dir.join("stop.json"), [0xff]).unwrap();
+        assert!(read_marker(&dir).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_written_is_made_of_the_spare() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-spare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        make_spare_marker(&dir);
+        // Writing through it fails, and a rename replaces it.
+        std::os::unix::fs::symlink(dir.join("none/there"), dir.join("stop.json")).unwrap();
+        write_marker(&dir, "{}");
+        assert!(read_marker(&dir).is_some());
+        assert!(!dir.join("stop.spare").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Windows deletes no file that is still open, so an end would never finish.
