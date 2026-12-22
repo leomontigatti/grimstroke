@@ -114,7 +114,11 @@ impl<N: Number> Sender<N> {
         let Some(send) = Send::deserialize(frame).ok().filter(valid) else {
             return Ok(Err(SendError::Invalid));
         };
-        if self.wait_for_chat(&send.chat_id).await?.is_none() {
+        // An unknown chat can only come once connected.
+        if self.number.ready().await.is_none() {
+            return Ok(Err(SendError::NotSent));
+        }
+        if !self.wait_for_chat(&send.chat_id).await? {
             return Ok(Err(SendError::UnknownChat));
         }
         let (media, text) = match &send.content {
@@ -128,6 +132,9 @@ impl<N: Number> Sender<N> {
         if self.number.ready().await.is_none() {
             return Ok(Err(SendError::NotSent));
         }
+        // Before anything shows on the contact's phone: with a full disk this is tried
+        // again and again.
+        self.journal.lock().unwrap().writable()?;
         let message = match media {
             None => wa::Message::text(text.to_string()),
             Some(media) => {
@@ -153,9 +160,13 @@ impl<N: Number> Sender<N> {
                 return Ok(Err(SendError::UnknownChat));
             };
             self.number.typing(&to, typing).await;
-            if self.number.ready().await == Some(connection)
-                && self.address(&send.chat_id)?.as_ref() == Some(&to)
-            {
+            if self.number.ready().await != Some(connection) {
+                continue;
+            }
+            // Under one lock, so nothing received in between can move the phone.
+            let journal = self.journal.lock().unwrap();
+            if self.address_in(&journal, &send.chat_id)?.as_ref() == Some(&to) {
+                journal.set_sent(id, None)?;
                 break to;
             }
         };
@@ -163,7 +174,6 @@ impl<N: Number> Sender<N> {
             "sending",
             json!({"id": id, "text_chars": text.chars().count(), "file": media.is_some()}),
         );
-        self.journal.lock().unwrap().set_sent(id, None)?;
         let status = self.number.send(&to, id, message).await;
         self.next = Instant::now() + send_gap(rand::random());
         info("send done", json!({"id": id, "result": status}));
@@ -185,7 +195,7 @@ impl<N: Number> Sender<N> {
 
     /// The address of a chat that exists. With receive off only the product knows, so
     /// it answers for it and names the phone.
-    fn address(&self, chat_id: &str) -> rusqlite::Result<Option<Jid>> {
+    fn address_in(&self, journal: &Journal, chat_id: &str) -> rusqlite::Result<Option<Jid>> {
         if self.status.borrow().receive != Some(true) {
             let phone = chat_id
                 .strip_prefix("pn:")
@@ -193,16 +203,20 @@ impl<N: Number> Sender<N> {
             return Ok(phone.map(Jid::pn));
         }
         // The lid goes first: it stays the person's when the phone moves on.
-        let contact = self.journal.lock().unwrap().contact(chat_id)?;
+        let contact = journal.contact(chat_id)?;
         Ok(contact.and_then(|Contact { lid, phone }| lid.map(Jid::lid).or(phone.map(Jid::pn))))
     }
 
-    /// The same, but a chat not known yet may come with the history still arriving.
-    async fn wait_for_chat(&self, chat_id: &str) -> rusqlite::Result<Option<Jid>> {
+    fn address(&self, chat_id: &str) -> rusqlite::Result<Option<Jid>> {
+        self.address_in(&self.journal.lock().unwrap(), chat_id)
+    }
+
+    /// Whether the chat exists. One not known yet may come with the history still
+    /// arriving.
+    async fn wait_for_chat(&self, chat_id: &str) -> rusqlite::Result<bool> {
         let mut progress = None;
         let mut until = Instant::now() + HISTORY;
         loop {
-            let address = self.address(chat_id)?;
             let (now, receive) = {
                 let status = self.status.borrow();
                 (status.history_progress, status.receive == Some(true))
@@ -210,9 +224,11 @@ impl<N: Number> Sender<N> {
             if now != progress {
                 (progress, until) = (now, Instant::now() + HISTORY);
             }
+            // This before the chat: the last of the history can come in between.
             let coming = now.is_some() || self.journal.lock().unwrap().history_coming()?;
-            if address.is_some() || !receive || !coming || Instant::now() >= until {
-                return Ok(address);
+            let known = self.address(chat_id)?.is_some();
+            if known || !receive || !coming || Instant::now() >= until {
+                return Ok(known);
             }
             sleep(Duration::from_secs(5)).await;
         }
@@ -536,6 +552,36 @@ mod tests {
         other.execute_batch("DROP TRIGGER full").unwrap();
         let answer = test.answers.recv().await.unwrap();
         assert!(answer.contains("invalid"), "{answer}");
+        drop((test, other));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn while_nothing_can_be_written_the_contact_sees_nothing() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.db");
+        let mut journal = Journal::open(&path).unwrap();
+        journal.record(vec![chat(Some("1"), None)]).unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        let full = |table: &str| {
+            format!(
+                "CREATE TRIGGER full_{table} BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;"
+            )
+        };
+        other
+            .execute_batch(&(full("sent") + &full("setting")))
+            .unwrap();
+        let mut test = start(Arc::new(Mutex::new(journal)), |_| {});
+        test.put(json!({}));
+        sleep(Duration::from_secs(300)).await;
+        assert_eq!(test.sent(), [""; 0]);
+        other
+            .execute_batch("DROP TRIGGER full_sent; DROP TRIGGER full_setting;")
+            .unwrap();
+        assert!(test.answers.recv().await.unwrap().contains("sent"));
+        assert_eq!(test.sent().len(), 2);
         drop((test, other));
         let _ = std::fs::remove_dir_all(dir);
     }

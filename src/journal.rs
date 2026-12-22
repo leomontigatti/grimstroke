@@ -96,7 +96,7 @@ impl Journal {
     pub fn set_receive(&self, on: bool) -> Result<()> {
         self.db.execute_batch(
             "DELETE FROM history; DELETE FROM sent;
-             INSERT OR REPLACE INTO setting VALUES ('linked_at', unixepoch());",
+             DELETE FROM setting WHERE name = 'history_since';",
         )?;
         self.db.execute(
             "INSERT OR REPLACE INTO setting VALUES ('receive', ?1)",
@@ -141,13 +141,32 @@ impl Journal {
             .optional()
     }
 
-    /// Whether chats may still turn up in this link's history: it is new, so the phone
-    /// may not have sent any yet, or some is still to be read.
+    /// `run` is connected, so the phone can send this link's history. Only the first
+    /// time counts.
+    pub fn history_can_come(&self) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO setting VALUES ('history_since', unixepoch())",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Fails when nothing can be written: a full disk still reads.
+    pub fn writable(&self) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO setting VALUES ('written', unixepoch())",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Whether chats may still turn up in this link's history: the phone may not have
+    /// sent any yet, or some is still to be read.
     pub fn history_coming(&self) -> Result<bool> {
         self.db.query_row(
             "SELECT EXISTS (SELECT 1 FROM history WHERE notification IS NOT NULL)
-                 OR EXISTS (SELECT 1 FROM setting WHERE name = 'linked_at'
-                            AND unixepoch() - value < 600)",
+                 OR NOT EXISTS (SELECT 1 FROM setting WHERE name = 'history_since'
+                                AND unixepoch() - value >= 600)",
             [],
             |r| r.get(0),
         )

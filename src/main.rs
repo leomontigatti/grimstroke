@@ -1050,6 +1050,15 @@ async fn cmd_run(args: &[String]) {
             });
             if stop.is_none() {
                 let _ = agent.client.set(client.clone());
+                let (mut status, journal) = (agent.status.subscribe(), journal.clone());
+                tokio::spawn(async move {
+                    let connected = status.wait_for(|s| s.whatsapp == WhatsApp::Connected);
+                    if connected.await.is_ok()
+                        && let Err(e) = journal.lock().unwrap().history_can_come()
+                    {
+                        error("journal write failed", json!({"err": sqlite_code(&e)}));
+                    }
+                });
                 whatsapp = Some((client, bot.spawn()));
             }
         }
