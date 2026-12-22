@@ -228,6 +228,8 @@ impl<D: Device> Life<D> {
                 let importing = journal.importing();
                 journal.give_up_files()?;
                 if !importing && journal.waiting()? == 0 {
+                    // Under the same lock, so nothing comes in between.
+                    journal.end_history()?;
                     break;
                 }
             }
@@ -577,6 +579,9 @@ mod tests {
     async fn history_still_being_written_is_waited_for() {
         let test = start(WhatsApp::Connected, journal(), |_| {});
         let import = test.journal.lock().unwrap().imports.clone();
+        let key = whatsapp_rust::HistorySyncKey::new("c", "s", "i");
+        let expected = test.journal.lock().unwrap().expect_history(&key, b"n");
+        expected.unwrap();
         test.tell(Event::LoggedOut);
         assert_eq!(test.after(60).await, WhatsApp::Unlinking);
         let mut photo = receipt();
@@ -606,6 +611,9 @@ mod tests {
         assert!(batch.items.last().unwrap().contains("media_unavailable"));
         test.journal.lock().unwrap().taken(batch.seq).unwrap();
         assert_eq!(test.after(60).await, WhatsApp::Unlinked);
+        // What still downloads is not taken.
+        let journal = test.journal.lock().unwrap();
+        assert!(journal.unfinished_history().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

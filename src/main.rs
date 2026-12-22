@@ -343,6 +343,9 @@ impl HistorySyncDurabilityHook for Receiver {
             journal::import_history(&journal, &key, &compressed)
         })
         .await??;
+        let Some(skipped) = skipped else {
+            return Ok(());
+        };
         if skipped > 0 {
             warn("history chats could not be read", json!({"count": skipped}));
         }
@@ -1015,7 +1018,7 @@ async fn cmd_send(args: &[String]) {
     if typing {
         let d = typing_duration(&text, rand::random::<f64>());
         info("typing", json!({"for": ms(d)}));
-        show_typing(&client, &jid, d).await;
+        show_typing(&client, &jid, d, || true).await;
     }
 
     let sent_at = Instant::now();
@@ -1060,12 +1063,15 @@ async fn cmd_send(args: &[String]) {
     shutdown(handle, &agent).await;
 }
 
-async fn show_typing(client: &Client, to: &Jid, time: Duration) {
+async fn show_typing(client: &Client, to: &Jid, time: Duration, connected: impl Fn() -> bool) {
     if let Err(e) = client.chatstate().send_composing(to).await {
         warn("composing failed", json!({"err": redact(&e.to_string())}));
     }
     tokio::time::sleep(time).await;
-    if let Err(e) = client.chatstate().send_paused(to).await {
+    // A new connection never said it was typing.
+    if connected()
+        && let Err(e) = client.chatstate().send_paused(to).await
+    {
         warn("paused failed", json!({"err": redact(&e.to_string())}));
     }
 }
@@ -1406,7 +1412,7 @@ impl sender::Number for Number {
 
     async fn typing(&self, on: u64, to: &Jid, time: Duration) {
         if let Some((_, client)) = self.0.on(on) {
-            show_typing(&client, to, time).await;
+            show_typing(&client, to, time, || self.0.on(on).is_some()).await;
         }
     }
 

@@ -430,6 +430,12 @@ impl Journal {
             .collect()
     }
 
+    /// The link is over: a chunk still on its way is no longer taken.
+    pub fn end_history(&self) -> Result<()> {
+        let delete = "DELETE FROM history WHERE notification IS NOT NULL";
+        self.db.execute(delete, []).map(|_| ())
+    }
+
     /// Whether history is still being written.
     pub fn importing(&self) -> bool {
         Arc::strong_count(&self.imports) > 1
@@ -447,19 +453,20 @@ impl Journal {
 
 /// Writes a history chunk's messages, then settles its notification. Locks for one
 /// chat at a time, so new messages do not wait for the whole chunk. Returns how
-/// many chats could not be read; asking again would bring the same bytes. One
+/// many chats could not be read; asking again would bring the same bytes. Nothing
+/// when the chunk is not waited for: it was settled, or its link is over. One
 /// import runs at a time: a replay and WhatsApp's own delivery can overlap, and the
 /// second must find the notification settled.
 pub fn import_history(
     journal: &Mutex<Journal>,
     key: &HistorySyncKey,
     compressed: &[u8],
-) -> HookResult<usize> {
+) -> HookResult<Option<usize>> {
     static ONE: Mutex<()> = Mutex::new(());
     let _importing = journal.lock().unwrap().imports.clone();
     let _one = ONE.lock().unwrap();
     if !journal.lock().unwrap().expects_history(key)? {
-        return Ok(0);
+        return Ok(None);
     }
     let mut chats = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
     while let Some(conversation) = chats.next_conversation()? {
@@ -469,7 +476,7 @@ pub fn import_history(
         std::thread::sleep(Duration::from_millis(1));
     }
     journal.lock().unwrap().settle_history(key)?;
-    Ok(chats.skipped_conversations())
+    Ok(Some(chats.skipped_conversations()))
 }
 
 fn write(tx: &Transaction, entries: Vec<Entry>) -> Result<()> {
@@ -885,11 +892,12 @@ mod tests {
         assert_eq!(unfinished(), [(key.clone(), b"n".to_vec())]);
         assert_eq!(journal.lock().unwrap().waiting().unwrap(), 0);
 
-        assert_eq!(import_history(&journal, &key, &chunk()).unwrap(), 0);
+        let import = || import_history(&journal, &key, &chunk()).unwrap();
+        assert_eq!(import(), Some(0));
         assert!(unfinished().is_empty());
         // Settled: a second copy of the same chunk adds nothing.
         journal.lock().unwrap().expect_history(&key, b"n").unwrap();
-        import_history(&journal, &key, &chunk()).unwrap();
+        assert_eq!(import(), None);
         let j = journal.into_inner().unwrap();
         // The contact's newest name in the chunk, announced once.
         assert_eq!(items(&j)[0]["name"], "second");
@@ -907,6 +915,16 @@ mod tests {
                 (json!("receipt"), Value::Null, json!("read")),
             ]
         );
+    }
+
+    #[test]
+    fn a_history_chunk_that_comes_after_the_end_is_not_taken() {
+        let journal = Mutex::new(journal());
+        let key = HistorySyncKey::new("c", "s", "i");
+        journal.lock().unwrap().expect_history(&key, b"n").unwrap();
+        journal.lock().unwrap().end_history().unwrap();
+        assert_eq!(import_history(&journal, &key, &chunk()).unwrap(), None);
+        assert_eq!(journal.lock().unwrap().waiting().unwrap(), 0);
     }
 
     #[test]
