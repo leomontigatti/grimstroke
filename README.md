@@ -72,7 +72,7 @@ automated replies (if any) ──► product ──► official channel ──�
 
 ## Status
 
-One-shot commands and a foreground `run`, on whatsapp-rust 0.9.0: it links, sends with a
+One-shot commands and `run`, in the foreground or the background, on whatsapp-rust 0.9.0: it links, sends with a
 chosen message id, watches receipts and stops on enforcement signals. The test
 that matters passed on one send, on 2026-12-21: on a coexistence number, a
 grimstroke send produced an echo whose `wamid` carries our id
@@ -81,8 +81,8 @@ Receive
 mode writes the number's one-to-one chats to `journal.sqlite` whenever a command
 is connected, and `run` hands them and their files to the product it is paired with
 and does what it asks: link, send, mark as read, unlink. That is all of the
-[contract](docs/contract.md); the daemon shape comes next, in
-[references](docs/references.md#the-shape-to-grow-into).
+[contract](docs/contract.md). An installer, a tray icon and signing are left for
+later: [references](docs/references.md#the-shape-to-grow-into).
 
 ```sh
 cargo run -- status                       # local session info, no network
@@ -92,13 +92,58 @@ cargo run -- link --receive               # the same, in receive mode
 cargo run -- send self "test"             # send to the "message yourself" chat
 cargo run -- pair https://inbox.example <code>   # pair with the product's inbox
 cargo run -- run                          # stay connected to WhatsApp and the product
+cargo run -- start                        # the same, in the background without a window
 cargo run -- logout                       # unlink and delete the session
 ```
 
-`--dir <path>` sets where the session, the journal, the pairing, `agent.log`, `agent.lock` and
-`stop.json` live (default: the current directory). Exit codes: 0 ok, 1 error, 2 usage,
+`--dir <path>` sets where the session, the journal, the pairing, `agent.log`, `agent.lock`,
+`stop.json` and its `stop.spare` live (default: the current directory). Exit codes: 0 ok, 1 error, 2 usage,
 3 passkey required, 4 stop (an enforcement signal; `stop.json` written, later
 connects refused).
+
+## Install on Windows, by hand
+
+Needs no administrator. The program is not signed, so SmartScreen warns once, and a
+computer with Smart App Control on refuses it.
+
+1. On a computer with Rust and the MSVC Build Tools, run
+   `cargo build --release --locked`. It makes `target\release\grimstroke.exe`.
+2. On the office computer, in PowerShell, make two folders. The second will hold the
+   number's keys and customers' messages: only this user can read it there.
+
+   ```powershell
+   mkdir "$env:LOCALAPPDATA\Programs\grimstroke", "$env:LOCALAPPDATA\grimstroke"
+   ```
+
+3. Copy `grimstroke.exe` to the first, and set both up for the commands below:
+
+   ```powershell
+   $g = "$env:LOCALAPPDATA\Programs\grimstroke\grimstroke.exe"
+   $d = "$env:LOCALAPPDATA\grimstroke"
+   ```
+
+4. Pair it with the address and the code the product shows:
+
+   ```powershell
+   $address = "https://inbox.example"
+   $code = "the code"
+   & $g --dir $d pair $address $code
+   ```
+
+5. `& $g --dir $d autostart on` starts it at each sign-in, and `& $g --dir $d start`
+   starts it now. The number is then linked from the product, by scanning its QR.
+
+`agent.log` in the second folder tells how it goes. If it does not start at sign-in,
+look whether Task Manager's list of startup apps has it disabled.
+
+Later, set both variables of step 3 again in the new window, then:
+
+- **To end it**: `taskkill /IM grimstroke.exe /F`, which ends every grimstroke on the
+  computer. What is on disk survives that.
+- **To update it**: end it, replace `grimstroke.exe`, and run `& $g --dir $d start`.
+- **To remove it**: unlink the number from the product and wait until it says so, run
+  `& $g --dir $d autostart off`, end it, and delete both folders. After a stop signal
+  it no longer unlinks: remove the device on the phone, under Linked devices, instead.
 
 ## Decisions
 

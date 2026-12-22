@@ -40,8 +40,9 @@ This repo keeps only its own facts, in the contract files the shared
   gitleaks finding that is not a secret is allowlisted in `.gitleaks.toml`
   with a comment, never dodged by rewording the line.
 - **Never against a real number unasked**: `link`, `send`, `logout` and, once
-  linked, `run` reach WhatsApp as the business's linked device. Run them only when the user asked
-  for that run, on the number they named
+  linked, `run`, `start` and `autostart on` (at the next sign-in) reach WhatsApp as
+  the business's linked device. Run them only when the user asked for that run, on
+  the number they named
   ([verification.md](docs/agents/verification.md)).
 - **Code language**: English everywhere: code, comments, commits, PRs, docs.
 - **Vocabulary and decisions**: the terms are in [GLOSSARY.md](GLOSSARY.md);

@@ -4,6 +4,7 @@ session.sqlite*
 agent.log
 agent.lock
 stop.json
+stop.spare
 link-qr.png
 # secrets and local settings
 .env*

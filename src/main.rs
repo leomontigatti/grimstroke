@@ -2,8 +2,10 @@
 //! never online, never replies on its own and stops on enforcement signals. It
 //! ignores everything inbound, unless linked with receive on: then it journals the
 //! one-to-one chats for the product (docs/adr/0003-receive-mode-one-reader-at-a-time.md).
-//! One-shot commands, and `run`, which stays connected to WhatsApp and the product.
+//! One-shot commands, and `run`, which stays connected to WhatsApp and the product
+//! and can go in the background.
 
+mod background;
 mod contract;
 mod files;
 mod journal;
@@ -75,13 +77,22 @@ fn emit(level: &str, msg: &str, fields: Value) {
         obj.extend(m);
     }
     let line = Value::Object(obj).to_string();
-    println!("{line}");
+    // A reader that has gone is no reason to end.
+    let _ = writeln!(std::io::stdout(), "{line}");
     if let Some(m) = LOGFILE.get()
         && let Ok(mut g) = m.lock()
         && let Some(f) = g.as_mut()
     {
         let _ = writeln!(f, "{line}");
     }
+}
+fn logging() -> bool {
+    LOGFILE.get().is_some_and(|f| f.lock().unwrap().is_some())
+}
+/// Without the directories: they are those of the computer that built this.
+fn place(at: &std::panic::Location) -> String {
+    let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
+    format!("{file}:{}", at.line())
 }
 fn info(msg: &str, f: Value) {
     emit("INFO", msg, f)
@@ -131,8 +142,33 @@ fn stop_path() -> PathBuf {
 }
 /// The signal that stopped the agent, until a person deletes the file.
 fn read_stop() -> Option<String> {
-    let marker = std::fs::read_to_string(stop_path()).ok()?;
-    Some(stop_reason(&marker))
+    read_marker(dir())
+}
+fn read_marker(dir: &Path) -> Option<String> {
+    match std::fs::read_to_string(dir.join("stop.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // One that cannot be read is still there.
+        marker => Some(stop_reason(&marker.unwrap_or_default())),
+    }
+}
+/// Made before connecting: turning it into the marker takes no room on the disk.
+fn make_spare_marker(dir: &Path) {
+    let spare = dir.join("stop.spare");
+    if !spare.exists() {
+        let _ = std::fs::write(spare, "{}\n");
+    }
+}
+fn write_marker(dir: &Path, body: &str) {
+    let marker = dir.join("stop.json");
+    let Err(e) = std::fs::write(&marker, body) else {
+        return;
+    };
+    // Without a marker the next start would connect.
+    let spare = std::fs::rename(dir.join("stop.spare"), marker).is_ok();
+    error(
+        "stop marker not written",
+        json!({"err": format!("{:?}", e.kind()), "spare_used": spare}),
+    );
 }
 
 // ---------- shared agent state + event handler ----------
@@ -229,7 +265,7 @@ impl Agent {
             return;
         }
         let body = json!({"at": chrono::Utc::now().to_rfc3339(), "reason": reason, "detail": f});
-        let _ = std::fs::write(stop_path(), format!("{body}\n"));
+        write_marker(dir(), &format!("{body}\n"));
         error(
             "STOP: enforcement signal, stopping and refusing further connects",
             json!({"reason": reason, "detail": f}),
@@ -802,6 +838,7 @@ async fn build(
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
     make_private();
+    make_spare_marker(dir());
     // Anti-ban: library default DeviceProps (os "rust", platform UNKNOWN),
     // i.e. no with_device_props. Never announce "available" (default policy is
     // Automatic = available on connect). With receive off, don't process history.
@@ -1798,6 +1835,8 @@ fn usage() {
                                             pair with the product's inbox; --replace
                                             deletes what another inbox had yet to take
   grimstroke run                            stay connected to WhatsApp and the product
+  grimstroke start                          run in the background, without a window
+  grimstroke autostart on|off               start at each sign-in (Windows only)
   grimstroke status                         local session info (no network)
   grimstroke logout [--local-only]          unlink from the phone, delete session
   grimstroke wamid <wamid.…>                decode a Cloud API wamid (no network)
@@ -1831,7 +1870,9 @@ fn main() {
     if args.is_empty() {
         usage_exit();
     }
-    let d = std::fs::canonicalize(&d).unwrap_or(d);
+    // Not `canonicalize`: on Windows it puts `\\?\` in front, which the sign-in line
+    // and other programs may not take.
+    let d = std::path::absolute(&d).unwrap_or(d);
     DIR.set(d).ok();
     let mut oo = OpenOptions::new();
     oo.create(true).append(true);
@@ -1841,12 +1882,37 @@ fn main() {
     LOGFILE.set(Mutex::new(lf)).ok();
     log::set_logger(&LibLogger).ok();
     log::set_max_level(log::LevelFilter::Warn);
+    // In the background nothing else would show it. Its text can hold anything.
+    std::panic::set_hook(Box::new(|panic| {
+        error("panic", json!({"at": panic.location().map(place)}));
+    }));
 
     let cmd = args.remove(0);
     match cmd.as_str() {
         "wamid" => {
             cmd_wamid(&args);
             std::process::exit(EXIT.load(Ordering::SeqCst));
+        }
+        // Nobody would hear a background `run` say so.
+        "start" | "autostart" if !logging() && args != ["off"] => fatal(
+            "agent.log cannot be written in the directory of --dir",
+            json!({}),
+        ),
+        "start" if args.is_empty() => {
+            // `run` takes the lock itself.
+            let pid = background::start(dir())
+                .unwrap_or_else(|e| fatal("start", json!({"err": format!("{:?}", e.kind())})));
+            return info("started; agent.log tells how it goes", json!({"pid": pid}));
+        }
+        "autostart" => {
+            let on = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                ["on"] => true,
+                ["off"] => false,
+                _ => usage_exit(),
+            };
+            background::set_autostart(dir(), on)
+                .unwrap_or_else(|e| fatal("autostart not changed", json!({"why": e})));
+            return info("autostart", json!({"on": on}));
         }
         "link" | "send" | "pair" | "run" | "logout" | "status" => {}
         _ => usage_exit(),
@@ -1910,6 +1976,30 @@ mod tests {
         {
             Err("no network".into())
         }
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_read_still_stops() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_marker(&dir), None);
+        std::fs::write(dir.join("stop.json"), [0xff]).unwrap();
+        assert!(read_marker(&dir).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_written_is_made_of_the_spare() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-spare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        make_spare_marker(&dir);
+        // Writing through it fails, and a rename replaces it.
+        std::os::unix::fs::symlink(dir.join("none/there"), dir.join("stop.json")).unwrap();
+        write_marker(&dir, "{}");
+        assert!(read_marker(&dir).is_some());
+        assert!(!dir.join("stop.spare").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Windows deletes no file that is still open, so an end would never finish.

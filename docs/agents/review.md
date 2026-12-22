@@ -11,7 +11,7 @@ A diff that touches any of these goes to the full review:
 
 - **The connection and anti-ban behaviour**: everything in `src/main.rs`
   (presence, typing, history, reconnects, stop signals, the one-client lock,
-  linking and passkeys).
+  linking and passkeys), and what starts it unattended (`src/background.rs`).
 - **What reaches a log**: redaction and masking in `src/logic.rs`.
 - **Customers' messages**: what is handed over and what is dropped
   (`src/receive.rs`), and what is on disk until then (`src/journal.rs`,
@@ -24,12 +24,13 @@ A diff that touches any of these goes to the full review:
 The paths, for `review.py`:
 
 ```review-paths
-full connection and anti-ban: ^src/main\.rs$
+full connection and anti-ban: ^src/(main|background)\.rs$
 full sends: ^src/sender\.rs$
 full logs and redaction: ^src/logic\.rs$
 full customers' messages: ^src/(contract|journal|product|receive)\.rs$
 full dependencies: ^Cargo\.(toml|lock)$
 full dependencies: ^rust-toolchain\.toml$
+full dependencies: ^\.cargo/
 full checks: ^\.github/workflows/
 full checks: ^\.githooks/
 full checks: ^scripts/check-
@@ -81,7 +82,7 @@ at once: the product's connection, the sends, the files and the life of the link
 ## Breadth
 
 - **Every exit path.** A change to how the agent stops, links or sends is
-  checked on each command (`link`, `send`, `pair`, `run`, `logout`, `status`) and each exit
+  checked on each command (`link`, `send`, `pair`, `run`, `start`, `autostart`, `logout`, `status`) and each exit
   code.
 - **Every platform.** Paths, file permissions, locks and signals are checked
   for Windows as well as Linux (CI's `test` job runs the tests on Windows, not
