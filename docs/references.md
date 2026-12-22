@@ -38,10 +38,11 @@ often.
 A throwaway prototype on whatsapp-rust 0.9.0 (now `src/`) linked, sent and
 watched receipts on Linux, in December 2026. What it showed about the library:
 
-- **Device props**: the library default, `os="rust"`, platform `UNKNOWN`; it
-  "does not impersonate a specific client by default". grimstroke sets no
-  `with_device_props`. Pair-code linking derives its server-required
-  `Browser (OS)` label from that default. QR is still preferred.
+- **Device props**: the library default is `os="rust"`, platform `UNKNOWN`; it
+  "does not impersonate a specific client by default". grimstroke sets the `os`
+  alone, to its own name, since the phone lists that under Linked devices (the
+  owner's call, 2026-12-22). Pair-code linking derives its server-required
+  `Browser (OS)` label from these. QR is still preferred.
 - **Presence**: whatsapp-rust sends `available` on its own by default
   (`PresencePolicy::Automatic`, like WhatsApp Web), which would show the number
   online and can stop the phone's notifications. grimstroke sets

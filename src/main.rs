@@ -34,6 +34,7 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::passkey::{AssertionRequest, CallbackAuthenticator, PasskeyError};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::{ConnectFailureReason, InboundMessage};
+use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::{
     HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, HookResult,
     InboundDurabilityHook,
@@ -172,6 +173,9 @@ fn write_marker(dir: &Path, body: &str) {
 
 // ---------- shared agent state + event handler ----------
 
+/// What the phone lists this as, under Linked devices.
+const DEVICE_NAME: &str = "grimstroke";
+
 #[derive(Default)]
 struct State {
     start: Option<Instant>,
@@ -180,6 +184,8 @@ struct State {
     acks: HashMap<String, Option<String>>,
     /// When this connection began, until its offline backlog is done.
     draining: Option<Instant>,
+    /// The backlog was done before the library said it is connected, as it often is.
+    drained: bool,
     connected_at: Option<Instant>,
     /// How long the last connection was up.
     lasted: Duration,
@@ -302,6 +308,11 @@ impl Agent {
         {
             let _ = run.send(event);
         }
+    }
+    /// Whether sends can go out as far as the offline backlog goes.
+    fn drained(&self) -> bool {
+        let since = self.st.lock().unwrap().draining;
+        since.is_none_or(|s| s.elapsed() > Duration::from_secs(20))
     }
     /// Only a live link moves between these two: a stop, or an end the product was
     /// told of, stays.
@@ -464,7 +475,11 @@ impl whatsapp_rust::ConnectAdmission for Pace {
             return Duration::ZERO;
         }
         // The library says nothing of some ends, and then tries again at once.
-        let unsaid = self.0.st.lock().unwrap().connected_at.take();
+        let unsaid = {
+            let mut st = self.0.st.lock().unwrap();
+            (st.draining, st.drained) = (None, false);
+            st.connected_at.take()
+        };
         if unsaid.is_some() {
             self.0.cut_off();
         }
@@ -491,7 +506,8 @@ impl EventHandler for Handler {
                 info("connected", json!({"t": a.t()}));
                 {
                     let mut st = a.st.lock().unwrap();
-                    (st.draining, st.connected_at) = (Some(Instant::now()), Some(Instant::now()));
+                    st.draining = (!std::mem::take(&mut st.drained)).then(Instant::now);
+                    st.connected_at = Some(Instant::now());
                 }
                 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
                 let number = CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1;
@@ -538,7 +554,10 @@ impl EventHandler for Handler {
                     "offline backlog done (ignored)",
                     json!({"count": c.count, "t": a.t()}),
                 );
-                a.st.lock().unwrap().draining = None;
+                {
+                    let mut st = a.st.lock().unwrap();
+                    st.drained = st.draining.take().is_none();
+                }
                 a.offline_done.notify_one();
                 if let Some(client) = a.client() {
                     let a = a.clone();
@@ -913,11 +932,12 @@ async fn build(
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
     make_private();
-    // Anti-ban: library default DeviceProps (os "rust", platform UNKNOWN),
-    // i.e. no with_device_props. Never announce "available" (default policy is
+    // Anti-ban: of the library's DeviceProps only the name changes, to what this is
+    // (platform UNKNOWN stays). It counts at linking alone. Never announce "available" (default policy is
     // Automatic = available on connect). With receive off, don't process history.
     let mut b = Bot::builder()
         .with_backend(store)
+        .with_device_props(DevicePropsOverride::new().with_os(DEVICE_NAME))
         .with_presence_policy(PresencePolicy::Manual)
         .with_http_client(http_client())
         .with_event_handler(Handler(agent.clone()))
@@ -1506,8 +1526,7 @@ impl sender::Number for Number {
             match state {
                 WhatsApp::Connected => {
                     // As `send`: the offline backlog first, but not for ever.
-                    let since = agent.and_then(|a| a.st.lock().unwrap().draining);
-                    let drained = since.is_none_or(|s| s.elapsed() > Duration::from_secs(20));
+                    let drained = agent.is_none_or(|a| a.drained());
                     // The library can end a connection and say nothing of it.
                     let up = self.0.client().is_some_and(|c| c.is_logged_in());
                     if drained && up && connection.is_some() {
@@ -1847,7 +1866,7 @@ async fn cmd_status() {
     let pn = client.pn();
     info(
         "status",
-        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired, "device_props_os": "rust (library default)"}),
+        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired}),
     );
     drop(bot);
 }
@@ -2175,6 +2194,28 @@ mod tests {
         assert!(gaps[..2].iter().all(|gap| *gap < 60), "{gaps:?}");
         assert!(gaps[2..].iter().all(|gap| *gap >= 15 * 60), "{gaps:?}");
         assert!(told.try_recv().is_err());
+    }
+
+    #[test]
+    fn sends_wait_for_the_backlog_whichever_way_round_it_is_told() {
+        use whatsapp_rust::ConnectAdmission as _;
+        use whatsapp_rust::wacore::types::events::{Connected, OfflineSyncCompleted};
+        let (link, _told) = mpsc::unbounded_channel();
+        let agent = Agent::with(watch::Sender::default(), Some(link));
+        let tell = |event| {
+            Handler(agent.clone()).handle_event(Arc::new(event));
+            agent.drained()
+        };
+        let connected = || Event::Connected(Connected::builder().build());
+        let done = || Event::OfflineSyncCompleted(OfflineSyncCompleted::builder().count(1).build());
+        assert_eq!([tell(done()), tell(connected())], [true, true]);
+        Pace(agent.clone()).delay();
+        assert_eq!([tell(connected()), tell(done())], [false, true]);
+        // One that ended in between says nothing of the next.
+        Pace(agent.clone()).delay();
+        tell(done());
+        Pace(agent.clone()).delay();
+        assert!(!tell(connected()));
     }
 
     /// The library is between connections, and has not said so.
