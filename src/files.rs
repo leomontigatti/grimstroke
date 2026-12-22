@@ -7,7 +7,7 @@ use crate::journal::{Journal, WaitingFile};
 use crate::logic::fetch_gap;
 use crate::{info, warn};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -51,121 +51,161 @@ struct Retry {
     broken: u32,
 }
 
+enum Moved {
+    /// Stored, or never coming.
+    Done,
+    Broken,
+    Later,
+}
+
 pub async fn run(
     sides: impl Sides,
     journal: Arc<Mutex<Journal>>,
     mut status: watch::Receiver<Status>,
 ) {
-    let mut retries = HashMap::<String, Retry>::new();
+    let mut retries = HashMap::<i64, Retry>::new();
     let mut next_fetch = Instant::now();
     let added = journal.lock().unwrap().files_added.clone();
     loop {
         let connected = status.borrow_and_update().whatsapp == WhatsApp::Connected;
-        let due = journal.lock().unwrap().waiting_files().map(|files| {
-            let kept: i64 = files.iter().map(|f| f.kept).sum();
-            let now = Instant::now();
-            files.into_iter().find(|f| {
-                let can_go = f.kept > 0 || (connected && kept < MAX_KEPT);
-                can_go && retries.get(&f.media_id).is_none_or(|r| r.at <= now)
-            })
-        });
-        let done = match due {
-            Ok(Some(file)) => {
-                move_one(&sides, &journal, &file, &mut retries, &mut next_fetch).await
+        let now = Instant::now();
+        let files = journal.lock().unwrap().waiting_files();
+        let files = match files {
+            Ok(files) => files,
+            Err(e) => {
+                journal_failed(&e);
+                sleep(Duration::from_secs(30)).await;
+                continue;
             }
-            Ok(None) => {
-                let now = Instant::now();
-                let retry = retries.values().map(|r| r.at).filter(|at| *at > now).min();
-                tokio::select! {
-                    _ = added.notified() => {}
-                    Ok(()) = status.changed() => {}
-                    () = sleep_until(retry.unwrap_or(now + MAX_WAIT)) => {}
-                }
-                Ok(())
-            }
-            Err(e) => Err(e),
         };
-        if let Err(e) = done {
-            crate::error("journal failed", json!({"err": crate::sqlite_code(&e)}));
-            sleep(Duration::from_secs(30)).await;
+        let can_fetch = connected && now >= next_fetch;
+        let Some(file) = next(files, &retries, can_fetch, now) else {
+            let times = retries.values().map(|r| r.at).chain([next_fetch]);
+            let wake = times.filter(|at| *at > now).min();
+            tokio::select! {
+                _ = added.notified() => {}
+                Ok(()) = status.changed() => {}
+                () = sleep_until(wake.unwrap_or(now + MAX_WAIT)) => {}
+            }
+            continue;
+        };
+        let moved = move_one(&sides, &journal, &file, &mut next_fetch).await;
+        let moved = moved.unwrap_or_else(|e| {
+            journal_failed(&e);
+            Moved::Later
+        });
+        let last = retries.remove(&file.copy);
+        let broken =
+            last.as_ref().map_or(0, |r| r.broken) + u32::from(matches!(moved, Moved::Broken));
+        if matches!(moved, Moved::Done) {
+            continue;
         }
+        if broken == MAX_BROKEN {
+            match unavailable(&journal, &file, Unavailable::Failed) {
+                Ok(()) => continue,
+                Err(e) => journal_failed(&e),
+            }
+        }
+        let wait = last.map_or(FIRST_WAIT, |r| (r.wait * 2).min(MAX_WAIT));
+        let (id, at) = (&file.media_id, Instant::now() + wait);
+        warn(
+            "file not handed over yet",
+            json!({"id": id, "again_s": wait.as_secs()}),
+        );
+        // One break less, so a failed write is tried again too.
+        let broken = broken.min(MAX_BROKEN - 1);
+        retries.insert(file.copy, Retry { at, wait, broken });
     }
+}
+
+/// New files before history. In each, those not tried yet, then the one whose turn
+/// came first, so one that keeps failing slowly does not hold up the rest.
+fn next(
+    files: Vec<WaitingFile>,
+    retries: &HashMap<i64, Retry>,
+    can_fetch: bool,
+    now: Instant,
+) -> Option<WaitingFile> {
+    let can_fetch = can_fetch && files.iter().map(|f| f.kept).sum::<i64>() < MAX_KEPT;
+    let kept: HashSet<String> = files
+        .iter()
+        .filter(|f| f.kept > 0)
+        .map(|f| f.media_id.clone())
+        .collect();
+    let turn = |f: &WaitingFile| retries.get(&f.copy).map(|r| r.at);
+    files
+        .into_iter()
+        .filter(|f| f.kept > 0 || (can_fetch && !kept.contains(&f.media_id)))
+        .filter(|f| turn(f).is_none_or(|at| at <= now))
+        .min_by_key(|f| (f.history, turn(f)))
 }
 
 async fn move_one(
     sides: &impl Sides,
     journal: &Arc<Mutex<Journal>>,
     file: &WaitingFile,
-    retries: &mut HashMap<String, Retry>,
     next_fetch: &mut Instant,
-) -> rusqlite::Result<()> {
-    let id = &file.media_id;
-    let never = |why: Unavailable| {
-        info("file unavailable", json!({"id": id, "why": why}));
-        journal.lock().unwrap().file_unavailable(id, why)
-    };
-    let mut broken = retries.get(id).map_or(0, |r| r.broken);
-    let kept = journal.lock().unwrap().kept_file(id)?;
+) -> rusqlite::Result<Moved> {
+    let kept = journal.lock().unwrap().kept_file(file.copy)?;
     let was_kept = kept.is_some();
     let bytes = match kept {
-        Some(bytes) => Some(bytes),
+        Some(bytes) => bytes,
         None => {
-            sleep_until(*next_fetch).await;
-            let source = journal.lock().unwrap().file_source(id)?;
+            let source = {
+                let journal = journal.lock().unwrap();
+                // With a full disk the download would be for nothing.
+                journal.writable()?;
+                journal.file_source(file.copy)?
+            };
             let fetched = sides.fetch(&source).await;
             *next_fetch = Instant::now() + fetch_gap(rand::random());
             match fetched {
-                Fetched::File(bytes) => Some(bytes),
+                Fetched::File(bytes) => bytes,
                 Fetched::Never(why) => {
-                    retries.remove(id);
-                    return never(why);
+                    unavailable(journal, file, why)?;
+                    return Ok(Moved::Done);
                 }
-                Fetched::Broken => {
-                    broken += 1;
-                    if broken == MAX_BROKEN {
-                        retries.remove(id);
-                        return never(Unavailable::Failed);
-                    }
-                    None
-                }
-                Fetched::Later => None,
+                Fetched::Broken => return Ok(Moved::Broken),
+                Fetched::Later => return Ok(Moved::Later),
             }
         }
     };
-    if let Some(bytes) = bytes {
-        let (size, bytes) = (bytes.len(), Arc::new(bytes));
-        match sides.put(id, &file.mime, bytes.clone()).await {
-            Put::Stored => {
-                journal.lock().unwrap().file_stored(id)?;
-                retries.remove(id);
-                info("file handed over", json!({"id": id, "bytes": size}));
-                return Ok(());
-            }
-            Put::Refused => {
-                retries.remove(id);
-                return never(Unavailable::Refused);
-            }
-            // WhatsApp may not have it by the time the product takes it.
-            Put::Later if !was_kept => {
-                let (journal, id) = (journal.clone(), id.clone());
-                let keeping = tokio::task::spawn_blocking(move || {
-                    journal.lock().unwrap().keep_file(&id, &bytes)
-                });
-                keeping.await.expect("keeping a file does not panic")?;
-            }
-            Put::Later => {}
+    let (id, size, bytes) = (&file.media_id, bytes.len(), Arc::new(bytes));
+    match sides.put(id, &file.mime, bytes.clone()).await {
+        Put::Stored => {
+            journal.lock().unwrap().file_stored(id)?;
+            info("file handed over", json!({"id": id, "bytes": size}));
+            return Ok(Moved::Done);
         }
+        Put::Refused => {
+            unavailable(journal, file, Unavailable::Refused)?;
+            return Ok(Moved::Done);
+        }
+        // WhatsApp may not have it by the time the product takes it.
+        Put::Later if !was_kept => {
+            let (journal, copy) = (journal.clone(), file.copy);
+            let keeping = tokio::task::spawn_blocking(move || {
+                journal.lock().unwrap().keep_file(copy, &bytes)
+            });
+            keeping.await.expect("keeping a file does not panic")?;
+        }
+        Put::Later => {}
     }
-    let wait = retries
-        .get(id)
-        .map_or(FIRST_WAIT, |r| (r.wait * 2).min(MAX_WAIT));
-    warn(
-        "file not handed over yet",
-        json!({"id": id, "again_s": wait.as_secs()}),
-    );
-    let at = Instant::now() + wait;
-    retries.insert(id.clone(), Retry { at, wait, broken });
+    Ok(Moved::Later)
+}
+
+fn unavailable(
+    journal: &Mutex<Journal>,
+    file: &WaitingFile,
+    why: Unavailable,
+) -> rusqlite::Result<()> {
+    journal.lock().unwrap().file_unavailable(file, why)?;
+    info("file unavailable", json!({"id": file.media_id, "why": why}));
     Ok(())
+}
+
+fn journal_failed(e: &rusqlite::Error) {
+    crate::error("journal failed", json!({"err": crate::sqlite_code(e)}));
 }
 
 #[cfg(test)]
@@ -182,6 +222,7 @@ mod tests {
         fetches: Arc<Mutex<VecDeque<Fetched>>>,
         puts: Arc<Mutex<VecDeque<Put>>>,
         asked: Arc<Mutex<Vec<String>>>,
+        fetched_at: Arc<Mutex<Vec<Instant>>>,
     }
 
     #[async_trait::async_trait]
@@ -189,6 +230,7 @@ mod tests {
         async fn fetch(&self, source: &[u8]) -> Fetched {
             let source = String::from_utf8_lossy(source);
             self.asked.lock().unwrap().push(format!("fetch {source}"));
+            self.fetched_at.lock().unwrap().push(Instant::now());
             let next = self.fetches.lock().unwrap().pop_front();
             next.unwrap_or_else(|| Fetched::File(b"file".to_vec()))
         }
@@ -249,7 +291,7 @@ mod tests {
                         truncated: false,
                     },
                 },
-                source: Some(id.as_bytes().to_vec()),
+                source: Some(format!("{id}{}", if *history { "-old" } else { "" }).into()),
             });
             let mut journal = self.journal.lock().unwrap();
             journal.record(entries.collect()).unwrap();
@@ -279,7 +321,7 @@ mod tests {
             [
                 "fetch new",
                 "put new image/jpeg 4",
-                "fetch old",
+                "fetch old-old",
                 "put old image/jpeg 4"
             ]
         );
@@ -340,14 +382,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_file_another_message_can_still_fetch_is_not_given_up() {
+        for photos in [[("a", false), ("a", true)], [("a", true), ("a", false)]] {
+            let test = Test::new(vec![Fetched::Never(Unavailable::Expired)], vec![]);
+            test.photos(&photos);
+            let asked = test.after(60).await;
+            assert_eq!(asked, ["fetch a", "fetch a-old", "put a image/jpeg 4"]);
+            assert_eq!((test.waiting(), test.told()), (0, None));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_file_that_comes_during_a_rest_goes_before_history() {
+        let test = Test::new(vec![], vec![]);
+        test.photos(&[("b", true), ("c", true)]);
+        test.after(0).await;
+        test.photos(&[("a", false)]);
+        assert_eq!(test.after(60).await[0], "fetch a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_failed_waits_behind_those_not_tried() {
+        let test = Test::new(vec![Fetched::Later, Fetched::Later], vec![]);
+        test.photos(&[("a", false), ("b", false), ("c", false)]);
+        sleep(Duration::from_secs(60)).await;
+        let asked = test.after(0).await;
+        assert_eq!(asked[..3], ["fetch a", "fetch b", "fetch c"]);
+        assert_eq!(test.waiting(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn downloads_are_spaced() {
         let test = Test::new(vec![], vec![]);
-        let ids: Vec<_> = (0..11).map(|n| n.to_string()).collect();
-        let photos: Vec<_> = ids.iter().map(|id| (id.as_str(), true)).collect();
-        test.photos(&photos);
-        // Ten rests of at least a second.
-        assert!(test.after(9).await.len() < 2 * 11);
+        test.photos(&[("a", true), ("b", true), ("c", true), ("d", true)]);
         test.after(60).await;
-        assert_eq!(test.waiting(), 0);
+        let at = test.fake.fetched_at.lock().unwrap();
+        assert_eq!(at.len(), 4);
+        assert!(
+            at.windows(2)
+                .all(|pair| pair[1] - pair[0] >= Duration::from_secs(1))
+        );
     }
 }

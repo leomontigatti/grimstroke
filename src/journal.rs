@@ -18,8 +18,11 @@ CREATE TABLE IF NOT EXISTS item (
     json TEXT NOT NULL,
     source BLOB
 );
+-- One row for each message that names a file: when one can no longer fetch it,
+-- another may.
 CREATE TABLE IF NOT EXISTS media (
-    media_id TEXT PRIMARY KEY,
+    copy INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id TEXT NOT NULL,
     source BLOB NOT NULL,
     mime TEXT NOT NULL,
     history INTEGER NOT NULL,
@@ -63,9 +66,11 @@ pub struct Journal {
     pub files_added: Arc<Notify>,
 }
 
-/// A file the product has yet to get.
+/// A file the product has yet to get, as one message names it.
 pub struct WaitingFile {
+    pub copy: i64,
     pub media_id: String,
+    pub history: bool,
     pub mime: String,
     /// Its bytes on this disk: 0 when it is still to be fetched.
     pub kept: i64,
@@ -243,9 +248,7 @@ impl Journal {
             "INSERT INTO media (media_id, source, mime, history)
              SELECT json_extract(json, '$.media.media_id'), source,
                     json_extract(json, '$.media.mime'), json_extract(json, '$.history')
-             FROM item WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq
-             ON CONFLICT DO UPDATE SET source = excluded.source,
-                                       history = min(history, excluded.history)",
+             FROM item WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq",
             [seq],
         )?;
         tx.execute("DELETE FROM item WHERE seq <= ?1", [seq])?;
@@ -254,36 +257,37 @@ impl Journal {
         Ok(())
     }
 
-    /// The files the product has yet to get, history last.
     pub fn waiting_files(&self) -> Result<Vec<WaitingFile>> {
         self.db
             .prepare_cached(
-                "SELECT media_id, mime, coalesce(length(file), 0) FROM media
-                 ORDER BY history, rowid",
+                "SELECT copy, media_id, history, mime, coalesce(length(file), 0) FROM media
+                 ORDER BY copy",
             )?
             .query_map([], |r| {
                 Ok(WaitingFile {
-                    media_id: r.get(0)?,
-                    mime: r.get(1)?,
-                    kept: r.get(2)?,
+                    copy: r.get(0)?,
+                    media_id: r.get(1)?,
+                    history: r.get(2)?,
+                    mime: r.get(3)?,
+                    kept: r.get(4)?,
                 })
             })?
             .collect()
     }
 
-    pub fn file_source(&self, media_id: &str) -> Result<Vec<u8>> {
-        let query = "SELECT source FROM media WHERE media_id = ?1";
-        self.db.query_row(query, [media_id], |r| r.get(0))
+    pub fn file_source(&self, copy: i64) -> Result<Vec<u8>> {
+        let query = "SELECT source FROM media WHERE copy = ?1";
+        self.db.query_row(query, [copy], |r| r.get(0))
     }
 
-    pub fn kept_file(&self, media_id: &str) -> Result<Option<Vec<u8>>> {
-        let query = "SELECT file FROM media WHERE media_id = ?1";
-        self.db.query_row(query, [media_id], |r| r.get(0))
+    pub fn kept_file(&self, copy: i64) -> Result<Option<Vec<u8>>> {
+        let query = "SELECT file FROM media WHERE copy = ?1";
+        self.db.query_row(query, [copy], |r| r.get(0))
     }
 
-    pub fn keep_file(&self, media_id: &str, file: &[u8]) -> Result<()> {
-        let update = "UPDATE media SET file = ?2 WHERE media_id = ?1";
-        self.db.execute(update, params![media_id, file])?;
+    pub fn keep_file(&self, copy: i64, file: &[u8]) -> Result<()> {
+        let update = "UPDATE media SET file = ?2 WHERE copy = ?1";
+        self.db.execute(update, params![copy, file])?;
         Ok(())
     }
 
@@ -294,12 +298,22 @@ impl Journal {
         Ok(())
     }
 
-    /// It never comes: the product is told so in its place.
-    pub fn file_unavailable(&mut self, media_id: &str, reason: Unavailable) -> Result<()> {
+    /// It never comes this way. Once no message is left to fetch it by, the product is
+    /// told so in its place. A refusal is about the file, so it ends them all.
+    pub fn file_unavailable(&mut self, file: &WaitingFile, reason: Unavailable) -> Result<()> {
+        let id = &file.media_id;
+        let all = reason == Unavailable::Refused;
         let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM media WHERE media_id = ?1", [media_id])?;
-        let media_id = media_id.into();
-        insert(&tx, &Item::MediaUnavailable { media_id, reason }, None)?;
+        tx.execute(
+            "DELETE FROM media WHERE copy = ?1 OR (?2 AND media_id = ?3)",
+            params![file.copy, all, id],
+        )?;
+        let query = "SELECT EXISTS (SELECT 1 FROM media WHERE media_id = ?1)";
+        let left: bool = tx.query_row(query, [id], |r| r.get(0))?;
+        if !left {
+            let media_id = id.clone();
+            insert(&tx, &Item::MediaUnavailable { media_id, reason }, None)?;
+        }
         tx.commit()?;
         self.added.notify_one();
         Ok(())
@@ -348,7 +362,7 @@ impl Journal {
     /// How much the product has yet to take: items, and files of those it took.
     pub fn waiting(&self) -> Result<i64> {
         self.db.query_row(
-            "SELECT (SELECT COUNT(*) FROM item) + (SELECT COUNT(*) FROM media)",
+            "SELECT (SELECT COUNT(*) FROM item) + (SELECT COUNT(DISTINCT media_id) FROM media)",
             [],
             |r| r.get(0),
         )

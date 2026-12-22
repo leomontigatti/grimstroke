@@ -4,6 +4,7 @@
 use crate::contract::{MAX_FILE, Status};
 use crate::files::Put;
 use crate::journal::{Batch, Journal};
+use crate::logic::transfer_limit;
 use crate::{error, info, warn};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,6 @@ const MAX_FRAME: usize = 1024 * 1024;
 const PING: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(90);
 const CONNECT: Duration = Duration::from_secs(30);
-/// A file at the size limit over a slow office line.
-const FILE: Duration = Duration::from_secs(600);
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const REVOKED: u16 = 4003;
 
@@ -75,7 +74,7 @@ impl Inbox {
 
     /// A file a send names, or nothing when the product cannot give it. Blocks.
     pub fn file(&self, media_id: &str) -> Option<Vec<u8>> {
-        let request = http(FILE)
+        let request = http(transfer_limit(MAX_FILE))
             .get(format!("{}/media/{media_id}", self.url))
             .header(header::AUTHORIZATION, bearer(&self.token)?);
         let mut answer = request.call().ok()?;
@@ -95,7 +94,7 @@ impl Inbox {
         // The type is a stranger's text, and may not fit a header.
         let mime = HeaderValue::from_str(mime)
             .unwrap_or(HeaderValue::from_static("application/octet-stream"));
-        let request = http(FILE)
+        let request = http(transfer_limit(file.len() as u64))
             .put(format!("{}/media/{media_id}", self.url))
             .header(header::AUTHORIZATION, bearer)
             .header(header::CONTENT_TYPE, mime);
@@ -653,7 +652,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_is_put_until_it_is_stored_or_refused() {
+    async fn an_answer_to_a_file_says_if_it_is_worth_trying_again() {
         let (product, inbox) = Product::new().await;
         let inbox = Arc::new(inbox);
         for (answer, mime, outcome) in [

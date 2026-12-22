@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
 use whatsapp_rust::PresencePolicy;
+use whatsapp_rust::http::UreqHttpClient;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::passkey::{AssertionRequest, CallbackAuthenticator, PasskeyError};
 use whatsapp_rust::prelude::*;
@@ -692,6 +693,17 @@ fn make_private() {
     }
 }
 
+/// The library's own has no time limit, so a server gone silent would hold up a
+/// download for ever.
+fn http_client() -> UreqHttpClient {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(transfer_limit(MAX_FILE)))
+        .tls_config(UreqHttpClient::tls_config_builder().build())
+        .build();
+    UreqHttpClient::with_agent(config.new_agent())
+}
+
 async fn build(
     agent: &Arc<Agent>,
     pair_code: Option<String>,
@@ -707,6 +719,7 @@ async fn build(
     let mut b = Bot::builder()
         .with_backend(store)
         .with_presence_policy(PresencePolicy::Manual)
+        .with_http_client(http_client())
         .with_event_handler(Handler(agent.clone()));
     if let Some(journal) = receiving {
         let _ = agent.journal.set(journal.clone());
@@ -1335,15 +1348,23 @@ impl files::Sides for Sides {
         // Encrypted it is a little longer. The library checks the file is the one the
         // message names.
         let limits = DownloadLimits::new(MAX_FILE + 1024, MAX_FILE);
-        let e = match client.download(file, limits).await {
-            Ok(file) => return Fetched::File(file),
-            Err(e) => e,
+        let limit = transfer_limit(file.file_length().unwrap_or(MAX_FILE));
+        let download = tokio::time::timeout(limit, client.download(file, limits));
+        let e = match download.await {
+            Ok(Ok(file)) => return Fetched::File(file),
+            Ok(Err(e)) => e,
+            Err(_) => {
+                warn("download timed out", json!({}));
+                return Fetched::Later;
+            }
         };
         warn("download failed", json!({"err": redact(&e.to_string())}));
         match e {
             E::ResourcePolicy(DownloadPolicyError::LimitExceeded { .. }) => {
                 Fetched::Never(Unavailable::TooLarge)
             }
+            // Not let in, which says nothing about the file.
+            e if e.http_status() == Some(401) => Fetched::Later,
             E::ReferenceRejected(_) => Fetched::Never(Unavailable::Expired),
             E::Preparation(_) => Fetched::Never(Unavailable::Failed),
             e if e
