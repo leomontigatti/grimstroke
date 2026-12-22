@@ -693,11 +693,13 @@ fn make_private() {
     }
 }
 
-/// The library's own has no time limit, so a server gone silent would hold up a
-/// download for ever.
+/// The library's own waits for ever on a server gone silent. This one gives up, and
+/// the library goes on to the next server.
 fn http_client() -> UreqHttpClient {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_per_write(Some(Duration::from_secs(60)))
         .timeout_global(Some(transfer_limit(MAX_FILE)))
         .tls_config(UreqHttpClient::tls_config_builder().build())
         .build();
@@ -1348,15 +1350,9 @@ impl files::Sides for Sides {
         // Encrypted it is a little longer. The library checks the file is the one the
         // message names.
         let limits = DownloadLimits::new(MAX_FILE + 1024, MAX_FILE);
-        let limit = transfer_limit(file.file_length().unwrap_or(MAX_FILE));
-        let download = tokio::time::timeout(limit, client.download(file, limits));
-        let e = match download.await {
-            Ok(Ok(file)) => return Fetched::File(file),
-            Ok(Err(e)) => e,
-            Err(_) => {
-                warn("download timed out", json!({}));
-                return Fetched::Later;
-            }
+        let e = match client.download(file, limits).await {
+            Ok(file) => return Fetched::File(file),
+            Err(e) => e,
         };
         warn("download failed", json!({"err": redact(&e.to_string())}));
         match e {

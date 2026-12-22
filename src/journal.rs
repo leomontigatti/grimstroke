@@ -308,7 +308,10 @@ impl Journal {
             "DELETE FROM media WHERE copy = ?1 OR (?2 AND media_id = ?3)",
             params![file.copy, all, id],
         )?;
-        let query = "SELECT EXISTS (SELECT 1 FROM media WHERE media_id = ?1)";
+        // One not acknowledged yet counts as well.
+        let query = "SELECT EXISTS (SELECT 1 FROM media WHERE media_id = ?1)
+             OR EXISTS (SELECT 1 FROM item WHERE source IS NOT NULL
+                        AND json_extract(json, '$.media.media_id') = ?1)";
         let left: bool = tx.query_row(query, [id], |r| r.get(0))?;
         if !left {
             let media_id = id.clone();

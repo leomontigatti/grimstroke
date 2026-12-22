@@ -78,8 +78,12 @@ pub async fn run(
                 continue;
             }
         };
-        let can_fetch = connected && now >= next_fetch;
-        let Some(file) = next(files, &retries, can_fetch, now) else {
+        // Another message's copy can have settled one that was waiting.
+        let copies: HashSet<i64> = files.iter().map(|f| f.copy).collect();
+        retries.retain(|copy, _| copies.contains(copy));
+        let file = next(files, &retries, connected, now);
+        // Nothing overtakes it during the rest: an upload can take long.
+        let Some(file) = file.filter(|f| f.kept > 0 || now >= next_fetch) else {
             let times = retries.values().map(|r| r.at).chain([next_fetch]);
             let wake = times.filter(|at| *at > now).min();
             tokio::select! {
@@ -123,10 +127,10 @@ pub async fn run(
 fn next(
     files: Vec<WaitingFile>,
     retries: &HashMap<i64, Retry>,
-    can_fetch: bool,
+    connected: bool,
     now: Instant,
 ) -> Option<WaitingFile> {
-    let can_fetch = can_fetch && files.iter().map(|f| f.kept).sum::<i64>() < MAX_KEPT;
+    let can_fetch = connected && files.iter().map(|f| f.kept).sum::<i64>() < MAX_KEPT;
     let kept: HashSet<String> = files
         .iter()
         .filter(|f| f.kept > 0)
@@ -266,6 +270,15 @@ mod tests {
         }
         /// Messages with a photo each, which the product has acknowledged.
         fn photos(&self, photos: &[(&str, bool)]) {
+            self.record(photos);
+            self.take();
+        }
+        fn take(&self) {
+            let mut journal = self.journal.lock().unwrap();
+            let seq = journal.batch().unwrap().unwrap().seq;
+            journal.taken(seq).unwrap();
+        }
+        fn record(&self, photos: &[(&str, bool)]) {
             let entries = photos.iter().map(|(id, history)| Entry {
                 contact: Contact {
                     lid: Some("1".into()),
@@ -295,8 +308,6 @@ mod tests {
             });
             let mut journal = self.journal.lock().unwrap();
             journal.record(entries.collect()).unwrap();
-            let seq = journal.batch().unwrap().unwrap().seq;
-            journal.taken(seq).unwrap();
         }
         async fn after(&self, seconds: u64) -> Vec<String> {
             sleep(Duration::from_secs(seconds)).await;
@@ -399,6 +410,19 @@ mod tests {
         test.after(0).await;
         test.photos(&[("a", false)]);
         assert_eq!(test.after(60).await[0], "fetch a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_is_not_given_up_while_a_message_naming_it_waits_for_its_ack() {
+        let test = Test::new(vec![Fetched::Never(Unavailable::Expired)], vec![]);
+        test.record(&[("a", true)]);
+        let seq = test.journal.lock().unwrap().batch().unwrap().unwrap().seq;
+        test.record(&[("a", false)]);
+        test.journal.lock().unwrap().taken(seq).unwrap();
+        assert_eq!(test.after(60).await, ["fetch a-old"]);
+        test.take();
+        assert_eq!(test.after(60).await, ["fetch a", "put a image/jpeg 4"]);
+        assert_eq!((test.waiting(), test.told()), (0, None));
     }
 
     #[tokio::test(start_paused = true)]
