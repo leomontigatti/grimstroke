@@ -2,7 +2,7 @@
 //! before WhatsApp is told the message arrived, and leaves only when the product
 //! has it (docs/adr/0003-receive-mode-one-reader-at-a-time.md).
 
-use crate::contract::Item;
+use crate::contract::{Item, Unavailable};
 use crate::receive::{Contact, Entry, history};
 use rusqlite::{Connection, OptionalExtension as _, Result, Transaction, params};
 use std::path::Path;
@@ -18,9 +18,15 @@ CREATE TABLE IF NOT EXISTS item (
     json TEXT NOT NULL,
     source BLOB
 );
+-- One row for each message that names a file: when one can no longer fetch it,
+-- another may.
 CREATE TABLE IF NOT EXISTS media (
-    media_id TEXT PRIMARY KEY,
-    source BLOB NOT NULL
+    copy INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id TEXT NOT NULL,
+    source BLOB NOT NULL,
+    mime TEXT NOT NULL,
+    history INTEGER NOT NULL,
+    file BLOB -- once fetched, when the product could not take it yet
 );
 CREATE TABLE IF NOT EXISTS contact (
     chat_id TEXT PRIMARY KEY,
@@ -56,6 +62,18 @@ pub struct Journal {
     db: Connection,
     /// Told when there is something new to hand over.
     pub added: Arc<Notify>,
+    /// Told when there are new files to fetch.
+    pub files_added: Arc<Notify>,
+}
+
+/// A file the product has yet to get, as one message names it.
+pub struct WaitingFile {
+    pub copy: i64,
+    pub media_id: String,
+    pub history: bool,
+    pub mime: String,
+    /// Its bytes on this disk: 0 when it is still to be fetched.
+    pub kept: i64,
 }
 
 /// The oldest items, as the JSON the product gets.
@@ -76,6 +94,7 @@ impl Journal {
         Ok(Self {
             db,
             added: Arc::default(),
+            files_added: Arc::default(),
         })
     }
 
@@ -226,13 +245,81 @@ impl Journal {
     pub fn taken(&mut self, seq: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO media
-             SELECT json_extract(json, '$.media.media_id'), source FROM item
-             WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq",
+            "INSERT INTO media (media_id, source, mime, history)
+             SELECT json_extract(json, '$.media.media_id'), source,
+                    json_extract(json, '$.media.mime'), json_extract(json, '$.history')
+             FROM item WHERE seq <= ?1 AND source IS NOT NULL ORDER BY seq",
             [seq],
         )?;
         tx.execute("DELETE FROM item WHERE seq <= ?1", [seq])?;
-        tx.commit()
+        tx.commit()?;
+        self.files_added.notify_one();
+        Ok(())
+    }
+
+    pub fn waiting_files(&self) -> Result<Vec<WaitingFile>> {
+        self.db
+            .prepare_cached(
+                "SELECT copy, media_id, history, mime, coalesce(length(file), 0) FROM media
+                 ORDER BY copy",
+            )?
+            .query_map([], |r| {
+                Ok(WaitingFile {
+                    copy: r.get(0)?,
+                    media_id: r.get(1)?,
+                    history: r.get(2)?,
+                    mime: r.get(3)?,
+                    kept: r.get(4)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn file_source(&self, copy: i64) -> Result<Vec<u8>> {
+        let query = "SELECT source FROM media WHERE copy = ?1";
+        self.db.query_row(query, [copy], |r| r.get(0))
+    }
+
+    pub fn kept_file(&self, copy: i64) -> Result<Option<Vec<u8>>> {
+        let query = "SELECT file FROM media WHERE copy = ?1";
+        self.db.query_row(query, [copy], |r| r.get(0))
+    }
+
+    pub fn keep_file(&self, copy: i64, file: &[u8]) -> Result<()> {
+        let update = "UPDATE media SET file = ?2 WHERE copy = ?1";
+        self.db.execute(update, params![copy, file])?;
+        Ok(())
+    }
+
+    /// The product has it.
+    pub fn file_stored(&self, media_id: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM media WHERE media_id = ?1", [media_id])?;
+        Ok(())
+    }
+
+    /// It never comes this way. Once no message is left to fetch it by, the product is
+    /// told so in its place. A refusal is about the file, so it ends them all.
+    pub fn file_unavailable(&mut self, file: &WaitingFile, reason: Unavailable) -> Result<()> {
+        let id = &file.media_id;
+        let all = reason == Unavailable::Refused;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "DELETE FROM media WHERE copy = ?1 OR (?2 AND media_id = ?3)",
+            params![file.copy, all, id],
+        )?;
+        // One not acknowledged yet counts as well.
+        let query = "SELECT EXISTS (SELECT 1 FROM media WHERE media_id = ?1)
+             OR EXISTS (SELECT 1 FROM item WHERE source IS NOT NULL
+                        AND json_extract(json, '$.media.media_id') = ?1)";
+        let left: bool = tx.query_row(query, [id], |r| r.get(0))?;
+        if !left {
+            let media_id = id.clone();
+            insert(&tx, &Item::MediaUnavailable { media_id, reason }, None)?;
+        }
+        tx.commit()?;
+        self.added.notify_one();
+        Ok(())
     }
 
     /// Keeps a history notification until its messages are here. One already settled
@@ -278,7 +365,7 @@ impl Journal {
     /// How much the product has yet to take: items, and files of those it took.
     pub fn waiting(&self) -> Result<i64> {
         self.db.query_row(
-            "SELECT (SELECT COUNT(*) FROM item) + (SELECT COUNT(*) FROM media)",
+            "SELECT (SELECT COUNT(*) FROM item) + (SELECT COUNT(DISTINCT media_id) FROM media)",
             [],
             |r| r.get(0),
         )

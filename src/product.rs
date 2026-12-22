@@ -1,8 +1,10 @@
 //! The connection to the product (docs/contract.md). grimstroke opens it; the
 //! product only answers.
 
-use crate::contract::Status;
+use crate::contract::{MAX_FILE, Status};
+use crate::files::Put;
 use crate::journal::{Batch, Journal};
+use crate::logic::transfer_limit;
 use crate::{error, info, warn};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
@@ -24,9 +26,6 @@ const MAX_FRAME: usize = 1024 * 1024;
 const PING: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(90);
 const CONNECT: Duration = Duration::from_secs(30);
-/// A file at the size limit over a slow office line.
-const FILE: Duration = Duration::from_secs(600);
-const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const REVOKED: u16 = 4003;
 
@@ -75,7 +74,7 @@ impl Inbox {
 
     /// A file a send names, or nothing when the product cannot give it. Blocks.
     pub fn file(&self, media_id: &str) -> Option<Vec<u8>> {
-        let request = http(FILE)
+        let request = http(transfer_limit(MAX_FILE))
             .get(format!("{}/media/{media_id}", self.url))
             .header(header::AUTHORIZATION, bearer(&self.token)?);
         let mut answer = request.call().ok()?;
@@ -85,6 +84,26 @@ impl Inbox {
         let file = answer.body_mut().with_config().limit(MAX_FILE);
         let file = file.read_to_vec().ok()?;
         (hex::encode(sha2::Sha256::digest(&file)) == media_id).then_some(file)
+    }
+
+    /// Gives the product a file. Blocks.
+    pub fn put(&self, media_id: &str, mime: &str, file: &[u8]) -> Put {
+        let Some(bearer) = bearer(&self.token) else {
+            return Put::Later;
+        };
+        // The type is a stranger's text, and may not fit a header.
+        let mime = HeaderValue::from_str(mime)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream"));
+        let request = http(transfer_limit(file.len() as u64))
+            .put(format!("{}/media/{media_id}", self.url))
+            .header(header::AUTHORIZATION, bearer)
+            .header(header::CONTENT_TYPE, mime);
+        match request.send(file).map(|answer| answer.status().as_u16()) {
+            Ok(200..=299) => Put::Stored,
+            Ok(401 | 408 | 429) => Put::Later,
+            Ok(400..=499) => Put::Refused,
+            _ => Put::Later,
+        }
     }
 }
 
@@ -382,9 +401,9 @@ mod tests {
         async fn answer(&self, response: String) -> String {
             let (mut stream, _) = self.0.accept().await.unwrap();
             let mut request = vec![];
-            // A POST's body can come after its headers.
+            // A body can come after its headers; those here end in "}".
             while !request.ends_with(b"}")
-                && (request.starts_with(b"POST") || !request.ends_with(b"\r\n\r\n"))
+                && (request.starts_with(b"P") || !request.ends_with(b"\r\n\r\n"))
             {
                 let mut buffer = [0; 1024];
                 let n = stream.read(&mut buffer).await.unwrap();
@@ -629,6 +648,34 @@ mod tests {
             assert!(request.starts_with(&format!("GET /agents/a1/media/{id} ")));
             assert!(request.contains("Bearer made-up-token"));
             assert_eq!(fetching.await.unwrap(), file);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_file_says_if_it_is_worth_trying_again() {
+        let (product, inbox) = Product::new().await;
+        let inbox = Arc::new(inbox);
+        for (answer, mime, outcome) in [
+            ("204 No Content", "image/jpeg", Put::Stored),
+            ("415 Unsupported Media Type", "a\nb", Put::Refused),
+            ("401 Unauthorized", "image/jpeg", Put::Later),
+            ("302 Found", "image/jpeg", Put::Later),
+            ("503 Service Unavailable", "image/jpeg", Put::Later),
+        ] {
+            let to = inbox.clone();
+            let putting = tokio::task::spawn_blocking(move || to.put("9f86", mime, b"{file}"));
+            let request = product.answer(http_answer(answer, "")).await.to_lowercase();
+            assert!(request.starts_with("put /agents/a1/media/9f86 "));
+            assert!(request.contains("bearer made-up-token"));
+            assert!(request.contains("content-length: 6\r\n"));
+            let sent = if mime.contains('/') {
+                mime
+            } else {
+                "application/octet-stream"
+            };
+            assert!(request.contains(&format!("content-type: {sent}\r\n")));
+            assert!(request.ends_with("{file}"));
+            assert_eq!(putting.await.unwrap(), outcome);
         }
     }
 

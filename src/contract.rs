@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 /// The longest text handed over; docs/contract.md § `message`.
 pub const MAX_TEXT_CHARS: usize = 65_536;
 
+/// The largest file, either way; docs/contract.md § Media.
+pub const MAX_FILE: u64 = 64 * 1024 * 1024;
+
 /// The whole state of the link; docs/contract.md § Status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename = "status")]
@@ -203,6 +206,20 @@ pub enum Item {
         status: ReceiptStatus,
         at: i64,
     },
+    MediaUnavailable {
+        media_id: String,
+        reason: Unavailable,
+    },
+}
+
+/// Why a file never comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unavailable {
+    Expired,
+    TooLarge,
+    Refused,
+    Failed,
 }
 
 impl Item {
@@ -213,6 +230,7 @@ impl Item {
             | Item::Delete { message, .. }
             | Item::Reaction { message, .. } => message.chat_id = id.into(),
             Item::Chat { chat_id, .. } | Item::Receipt { chat_id, .. } => *chat_id = id.into(),
+            Item::MediaUnavailable { .. } => {}
         }
     }
 }

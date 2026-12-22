@@ -49,6 +49,17 @@ pub fn send_gap(r: f64) -> Duration {
     Duration::from_secs_f64(2.0 + 4.0 * r)
 }
 
+/// The rest between two downloads: linking can bring thousands. `r` in [0,1).
+pub fn fetch_gap(r: f64) -> Duration {
+    Duration::from_secs_f64(1.0 + 2.0 * r)
+}
+
+/// The longest a file of this size may take: past it the other side has stalled, or
+/// the line is slower than 64 KB/s.
+pub fn transfer_limit(bytes: u64) -> Duration {
+    Duration::from_secs(60 + bytes / (64 * 1024))
+}
+
 // ---------- stop-on-error codes ----------
 
 pub const STOP_REASONS: [&str; 5] = [
