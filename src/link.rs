@@ -171,7 +171,7 @@ impl<D: Device> Life<D> {
         let mut waits = AGAIN.into_iter();
         loop {
             let ready =
-                self.status.borrow().online && self.journal.lock().unwrap().files_to_fetch()? == 0;
+                self.status.borrow().online && self.journal.lock().unwrap().close_once_fetched()?;
             if !ready {
                 if let Some(go_on) = self.wait(LOOK).await? {
                     return Ok(go_on);

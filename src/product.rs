@@ -68,9 +68,24 @@ impl Inbox {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&new)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
+        let written = file
+            .write_all(&serde_json::to_vec(self)?)
+            .and_then(|()| file.sync_all());
+        if let Err(e) = written {
+            // It can hold part of the token.
+            drop(file);
+            let _ = std::fs::remove_file(&new);
+            return Err(e);
+        }
         Ok(new)
+    }
+
+    /// Puts what `stage` wrote in its place.
+    pub fn replace(staged: &Path, path: &Path) -> std::io::Result<()> {
+        std::fs::rename(staged, path).inspect_err(|_| {
+            // It holds the token.
+            let _ = std::fs::remove_file(staged);
+        })
     }
 
     /// A file a send names, or nothing when the product cannot give it. Blocks.
@@ -101,8 +116,8 @@ impl Inbox {
             .header(header::CONTENT_TYPE, mime);
         match request.send(file).map(|answer| answer.status().as_u16()) {
             Ok(200..=299) => Put::Stored,
-            Ok(401 | 408 | 429) => Put::Later,
-            Ok(400..=499) => Put::Refused,
+            // Too large, not a type it takes, not a file it can use. Any other can pass.
+            Ok(413 | 415 | 422) => Put::Refused,
             _ => Put::Later,
         }
     }
@@ -690,6 +705,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_pairing_that_cannot_be_saved_leaves_no_token() {
+        let dir = std::env::temp_dir().join(format!("grimstroke-pair-{}", std::process::id()));
+        let path = dir.join("product.json");
+        // Nothing is renamed over a directory with something in it.
+        std::fs::create_dir_all(path.join("in the way")).unwrap();
+        let inbox: Inbox = serde_json::from_value(json!({"url": "", "token": "t"})).unwrap();
+        let staged = inbox.stage(&path).unwrap();
+        assert!(Inbox::replace(&staged, &path).is_err());
+        assert!(!staged.exists());
+        #[cfg(target_os = "linux")]
+        {
+            // A disk with no room.
+            std::os::unix::fs::symlink("/dev/full", &staged).unwrap();
+            assert!(inbox.stage(&path).is_err());
+            assert!(staged.symlink_metadata().is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn an_answer_to_a_file_says_if_it_is_worth_trying_again() {
         let (product, inbox) = Product::new().await;
@@ -698,6 +733,7 @@ mod tests {
             ("204 No Content", "image/jpeg", Put::Stored),
             ("415 Unsupported Media Type", "a\nb", Put::Refused),
             ("401 Unauthorized", "image/jpeg", Put::Later),
+            ("404 Not Found", "image/jpeg", Put::Later),
             ("302 Found", "image/jpeg", Put::Later),
             ("503 Service Unavailable", "image/jpeg", Put::Later),
         ] {
@@ -738,10 +774,11 @@ mod tests {
         let (product, inbox) = Product::new().await;
         let (_status, statuses) = watch::channel(Status::default());
         let test = async {
+            // Before the connection: its silence is counted from there.
+            let started = Instant::now();
             let mut socket = product.accept().await;
             assert_eq!(frame(&mut socket).await["type"], "status");
             tokio::time::pause();
-            let started = Instant::now();
             let mut pings = 0;
             while let Some(Ok(message)) = socket.next().await {
                 pings += usize::from(message.as_text() == Some("ping"));

@@ -119,8 +119,10 @@ unless `whatsapp` is `unlinked`. After `qr_expired`, a person asks again.
 { "type": "unlink" }
 ```
 
-grimstroke stops sending, downloads the media still to fetch, unlinks the device
-on the phone, finishes the handover and deletes the session, in that order.
+grimstroke stops sending, downloads the media still to fetch, stops taking in
+messages, unlinks the device on the phone, finishes the handover and deletes the
+session, in that order. So no message comes without its file: what arrives later
+stays on the phone.
 `whatsapp` is `unlinking` until all of it is done, however long WhatsApp or the
 product is away. History the phone is still sending is not waited for. Changing
 `receive` is an `unlink`, then a `link`. Ignored while `stopped`. A number
@@ -188,7 +190,8 @@ Comes before the first item of its chat, and again when something changes.
   null: WhatsApp does not always give them.
 - **`replaces`** lists other `chat_id`s known to be this same contact. The
   product moves their messages here, keeping one of any message it then holds
-  twice. It remembers the old ids: any item can still carry one, so it looks up
+  twice, and any reply still in its queue: left under a phone, one could reach
+  whoever has that phone later. It remembers the old ids: any item can still carry one, so it looks up
   the current id before matching a message. An old id is forgotten only when a
   later `chat` has it as its own `chat_id` (a phone given to someone else).
   grimstroke takes either in a `send` or a `read`.
@@ -243,10 +246,11 @@ both directions, and either side can check what it got.
 - **To the product**: once the message is acknowledged, grimstroke sends the
   decrypted file with `PUT <url>/media/<media_id>`, with its `Content-Type` and
   `Content-Length`. grimstroke keeps the file, or the means to fetch it, until
-  the answer. Any 2xx means stored for good, and a repeat gets the same. A 4xx
-  is a refusal and final, except 401, 408 and 429. After those, a 5xx or no
-  answer, it tries again for as long as it takes, without holding up other
-  files. So a file the product can never take must get a 4xx.
+  the answer. Any 2xx means stored for good, and a repeat gets the same. 413
+  (too large), 415 (not a type it takes) and 422 (not a file it can use) are
+  refusals and final. After any other answer or none, it tries again for as long
+  as it takes, without holding up other files. So a file the product can never
+  take must get one of those three.
 - **When it cannot**, it hands over
   `{ "type": "media_unavailable", "media_id": "…", "reason": "expired" }`.
   `reason` is `expired` (WhatsApp no longer has it, common in history),

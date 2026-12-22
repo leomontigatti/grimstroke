@@ -72,6 +72,18 @@ fn start_refuses_a_directory_that_is_not_there() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn run_does_not_connect_when_it_might_forget_a_stop() {
+    let dir = scratch("spare");
+    // No file can be written where a directory is.
+    std::fs::create_dir_all(dir.join("state/stop.spare")).unwrap();
+    let run = grimstroke(&dir, &["run"]).output().unwrap();
+    let said = String::from_utf8_lossy(&run.stdout).into_owned();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(run.status.code(), Some(1));
+    assert!(said.contains("stop.spare cannot be written"), "{said}");
+}
+
 #[cfg(windows)]
 #[test]
 fn the_program_does_not_name_the_visual_c_runtime() {

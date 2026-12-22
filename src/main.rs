@@ -152,11 +152,10 @@ fn read_marker(dir: &Path) -> Option<String> {
     }
 }
 /// Made before connecting: turning it into the marker takes no room on the disk.
-fn make_spare_marker(dir: &Path) {
+/// False when it cannot be, and a stop might then be forgotten.
+fn make_spare_marker(dir: &Path) -> bool {
     let spare = dir.join("stop.spare");
-    if !spare.exists() {
-        let _ = std::fs::write(spare, "{}\n");
-    }
+    spare.is_file() || std::fs::write(spare, "{}\n").is_ok()
 }
 fn write_marker(dir: &Path, body: &str) {
     let marker = dir.join("stop.json");
@@ -181,6 +180,11 @@ struct State {
     acks: HashMap<String, Option<String>>,
     /// When this connection began, until its offline backlog is done.
     draining: Option<Instant>,
+    connected_at: Option<Instant>,
+    /// How long the last connection was up.
+    lasted: Duration,
+    /// How `run` paces its reconnects.
+    reconnects: Reconnects,
     counts: BTreeMap<String, u64>,
     qr_n: u32,
     png: Option<PathBuf>,
@@ -212,6 +216,7 @@ struct Agent {
     passkey: AtomicBool,
 }
 
+/// For the one-shot commands; `run` goes by `Reconnects`.
 const MAX_RECONNECTS: u32 = 3;
 
 impl Agent {
@@ -313,13 +318,25 @@ impl Agent {
             }
         });
     }
+    /// The connection ended: what waits for the next one must not go out on this one.
+    fn cut_off(&self) {
+        self.set_online(false);
+        if self.run.is_some()
+            && let Some(journal) = self.journal.get()
+            && let Err(e) = journal.lock().unwrap().history_cut_off()
+        {
+            error("journal write failed", json!({"err": sqlite_code(&e)}));
+        }
+    }
     /// Journals what the library's hooks do not cover: it does not hold back
     /// WhatsApp's ack for these, so a failed write loses them.
     fn journal_event(&self, entry: Option<receive::Entry>) {
         if let (Some(journal), Some(entry)) = (self.journal.get(), entry)
-            && let Err(e) = journal.lock().unwrap().record(vec![entry])
+            && let Err(e) = journal.lock().unwrap().take_in(vec![entry])
+            // Else the link is ending.
+            && let Some(e) = e.downcast_ref()
         {
-            error("journal write failed", json!({"err": sqlite_code(&e)}));
+            error("journal write failed", json!({"err": sqlite_code(e)}));
         }
     }
     fn no_reconnect(&self) {
@@ -352,7 +369,7 @@ impl InboundDurabilityHook for Receiver {
             .iter()
             .filter_map(|m| receive::delivered(&m.info, &m.message))
             .collect();
-        Ok(self.journal.lock().unwrap().record(entries)?)
+        self.journal.lock().unwrap().take_in(entries)
     }
 }
 
@@ -365,7 +382,7 @@ impl HistorySyncDurabilityHook for Receiver {
         notification: &[u8],
     ) -> HookResult<()> {
         let journal = self.journal.lock().unwrap();
-        Ok(journal.expect_history(key, notification)?)
+        journal.expect_history(key, notification)
     }
 
     async fn on_compressed_chunk(
@@ -385,8 +402,7 @@ impl HistorySyncDurabilityHook for Receiver {
         if skipped > 0 {
             warn("history chats could not be read", json!({"count": skipped}));
         }
-        let progress = metadata.progress.filter(|p| *p < 100);
-        self.status.send_modify(|s| s.history_progress = progress);
+        show_progress(&self.status, metadata.progress);
         Ok(())
     }
 }
@@ -414,9 +430,55 @@ async fn finish_history(client: &Arc<Client>, agent: &Agent) {
             );
         }
     }
-    // A chunk fetched again brought its old progress, and maybe none follows to clear
-    // it. One that does arrive sets it again.
-    agent.status.send_modify(|s| s.history_progress = None);
+}
+
+/// The phone can stop halfway, and a chunk fetched again brings its old progress. So
+/// it goes once nothing has come for a while. Not every chunk brings one.
+fn show_progress(status: &watch::Sender<Status>, progress: Option<u32>) {
+    const STALE: Duration = Duration::from_secs(600);
+    static CHUNKS: AtomicU64 = AtomicU64::new(0);
+    let mut chunk = 0;
+    // Counted and compared under the status's lock, so an old timer clears nothing new.
+    status.send_modify(|s| {
+        chunk = CHUNKS.fetch_add(1, Ordering::SeqCst) + 1;
+        if progress.is_some() {
+            s.history_progress = progress.filter(|p| *p < 100);
+        }
+    });
+    let status = status.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(STALE).await;
+        status.send_if_modified(|s| {
+            CHUNKS.load(Ordering::SeqCst) == chunk && s.history_progress.take().is_some()
+        });
+    });
+}
+
+/// Paces the connections of `run`. The library asks before each try.
+struct Pace(Arc<Agent>);
+
+impl whatsapp_rust::ConnectAdmission for Pace {
+    fn delay(&self) -> Duration {
+        // The other commands have their own limit.
+        if self.0.run.is_none() {
+            return Duration::ZERO;
+        }
+        // The library says nothing of some ends, and then tries again at once.
+        let unsaid = self.0.st.lock().unwrap().connected_at.take();
+        if unsaid.is_some() {
+            self.0.cut_off();
+        }
+        let rest = {
+            let mut st = self.0.st.lock().unwrap();
+            let said = std::mem::take(&mut st.lasted);
+            let lasted = unsaid.map_or(said, |at| at.elapsed());
+            st.reconnects.next(lasted)
+        };
+        if !rest.is_zero() {
+            warn("connections do not last", json!({"next_try_in": ms(rest)}));
+        }
+        rest
+    }
 }
 
 struct Handler(Arc<Agent>);
@@ -427,7 +489,10 @@ impl EventHandler for Handler {
         match &*event {
             Event::Connected(_) => {
                 info("connected", json!({"t": a.t()}));
-                a.st.lock().unwrap().draining = Some(Instant::now());
+                {
+                    let mut st = a.st.lock().unwrap();
+                    (st.draining, st.connected_at) = (Some(Instant::now()), Some(Instant::now()));
+                }
                 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
                 let number = CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1;
                 a.connection.store(number, Ordering::SeqCst);
@@ -446,7 +511,15 @@ impl EventHandler for Handler {
                     "disconnected",
                     json!({"reason": format!("{:?}", d.reason), "n": n, "t": a.t()}),
                 );
-                a.set_online(false);
+                a.cut_off();
+                if a.run.is_some() {
+                    let mut st = a.st.lock().unwrap();
+                    st.lasted = st
+                        .connected_at
+                        .take()
+                        .map_or(Duration::ZERO, |at| at.elapsed());
+                    return;
+                }
                 // Capped reconnects: library backoff is Fibonacci+jitter; we allow 3.
                 if n > MAX_RECONNECTS {
                     warn(
@@ -530,6 +603,8 @@ impl EventHandler for Handler {
                 a.pair_failed.notify_one();
             }
             Event::PairSuccess(p) => {
+                // The phone's answer ends the connection, and the next is the link's first.
+                a.st.lock().unwrap().reconnects.start_over();
                 // Before any message of the number is written.
                 if let Some(journal) = a.journal.get()
                     && let Err(e) = journal.lock().unwrap().linked_to(&p.id.user)
@@ -838,7 +913,6 @@ async fn build(
         .await
         .unwrap_or_else(|e| fatal("open session store", json!({"err": e.to_string()})));
     make_private();
-    make_spare_marker(dir());
     // Anti-ban: library default DeviceProps (os "rust", platform UNKNOWN),
     // i.e. no with_device_props. Never announce "available" (default policy is
     // Automatic = available on connect). With receive off, don't process history.
@@ -846,7 +920,8 @@ async fn build(
         .with_backend(store)
         .with_presence_policy(PresencePolicy::Manual)
         .with_http_client(http_client())
-        .with_event_handler(Handler(agent.clone()));
+        .with_event_handler(Handler(agent.clone()))
+        .with_connect_admission(Pace(agent.clone()));
     if let Some(journal) = receiving {
         let _ = agent.journal.set(journal.clone());
         let status = agent.status.clone();
@@ -1157,7 +1232,7 @@ async fn cmd_pair(args: &[String]) {
             });
         }
     }
-    std::fs::rename(staged, inbox_path()).unwrap_or_else(|e| unwritten(e));
+    product::Inbox::replace(&staged, &inbox_path()).unwrap_or_else(|e| unwritten(e));
     info("paired", json!({}));
 }
 
@@ -1433,7 +1508,9 @@ impl sender::Number for Number {
                     // As `send`: the offline backlog first, but not for ever.
                     let since = agent.and_then(|a| a.st.lock().unwrap().draining);
                     let drained = since.is_none_or(|s| s.elapsed() > Duration::from_secs(20));
-                    if drained && connection.is_some() {
+                    // The library can end a connection and say nothing of it.
+                    let up = self.0.client().is_some_and(|c| c.is_logged_in());
+                    if drained && up && connection.is_some() {
                         return connection;
                     }
                 }
@@ -1917,16 +1994,6 @@ fn main() {
         "link" | "send" | "pair" | "run" | "logout" | "status" => {}
         _ => usage_exit(),
     }
-    // `run` reads the marker itself: it tells the product, and does not connect.
-    if matches!(cmd.as_str(), "link" | "send")
-        && !force
-        && let Some(r) = read_stop()
-    {
-        fatal(
-            "stop marker present, refusing to connect",
-            json!({"reason": r, "file": stop_path().display().to_string()}),
-        );
-    }
     // One client per session: exclusive lock (std File::try_lock; works on Windows too).
     let lock = OpenOptions::new()
         .create(true)
@@ -1937,6 +2004,27 @@ fn main() {
     if lock.try_lock().is_err() {
         fatal(
             "another grimstroke process holds the session (one client per session)",
+            json!({}),
+        );
+    }
+    // Under the lock: who held it can just have recorded a stop.
+    // `run` reads the marker itself: it tells the product, and does not connect.
+    if matches!(cmd.as_str(), "link" | "send")
+        && !force
+        && let Some(r) = read_stop()
+    {
+        fatal(
+            "stop marker present, refusing to connect",
+            json!({"reason": r, "file": stop_path().display().to_string()}),
+        );
+    }
+    // Without the spare a stop might be forgotten. After a stop nothing connects.
+    if matches!(cmd.as_str(), "link" | "send" | "run")
+        && (cmd != "run" || read_stop().is_none())
+        && !make_spare_marker(dir())
+    {
+        fatal(
+            "stop.spare cannot be written, refusing to connect",
             json!({}),
         );
     }
@@ -1966,6 +2054,25 @@ mod tests {
     use super::*;
     use whatsapp_rust::transport::{Transport, TransportError, TransportEvent, TransportFactory};
 
+    /// The tests of the real client share one state directory.
+    static STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static DIALS: Mutex<Vec<tokio::time::Instant>> = Mutex::new(vec![]);
+
+    fn device() -> (Device, mpsc::UnboundedReceiver<link::Event>) {
+        let dir = std::env::temp_dir().join(format!("grimstroke-device-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        DIR.get_or_init(|| dir);
+        let journal = Journal::open(Path::new(":memory:")).unwrap();
+        let (run, told) = mpsc::unbounded_channel();
+        let device = Device {
+            status: watch::Sender::default(),
+            run,
+            journal: Arc::new(Mutex::new(journal)),
+            now: Mutex::default(),
+        };
+        (device, told)
+    }
+
     pub struct NoNetwork;
 
     #[async_trait::async_trait]
@@ -1974,6 +2081,7 @@ mod tests {
             &self,
         ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), TransportError>
         {
+            DIALS.lock().unwrap().push(tokio::time::Instant::now());
             Err("no network".into())
         }
     }
@@ -1993,7 +2101,7 @@ mod tests {
     fn a_marker_that_cannot_be_written_is_made_of_the_spare() {
         let dir = std::env::temp_dir().join(format!("grimstroke-spare-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        make_spare_marker(&dir);
+        assert!(make_spare_marker(&dir));
         // Writing through it fails, and a rename replaces it.
         std::os::unix::fs::symlink(dir.join("none/there"), dir.join("stop.json")).unwrap();
         write_marker(&dir, "{}");
@@ -2002,19 +2110,96 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn progress_goes_once_no_more_history_comes() {
+        let status = watch::Sender::<Status>::default();
+        let after = async |minutes: u64| {
+            tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
+            status.borrow().history_progress
+        };
+        show_progress(&status, Some(40));
+        assert_eq!(after(9).await, Some(40));
+        show_progress(&status, Some(50));
+        // One without progress keeps what is shown, and it goes on from there.
+        show_progress(&status, None);
+        assert_eq!(after(9).await, Some(50));
+        assert_eq!(after(2).await, None);
+        show_progress(&status, Some(99));
+        show_progress(&status, Some(100));
+        assert_eq!(after(0).await, None);
+    }
+
+    #[test]
+    fn an_end_counts_by_how_long_it_was_up_told_by_the_library_or_not() {
+        use whatsapp_rust::ConnectAdmission as _;
+        let ends = |run: bool, told: bool| {
+            let (link, _told) = mpsc::unbounded_channel();
+            let agent = Agent::with(watch::Sender::default(), run.then_some(link));
+            [180, 180, 180, 180, 601].map(|seconds| {
+                agent
+                    .status
+                    .send_modify(|s| s.whatsapp = WhatsApp::Connecting);
+                agent.set_online(true);
+                let at = Instant::now().checked_sub(Duration::from_secs(seconds));
+                agent.st.lock().unwrap().connected_at = Some(at.unwrap());
+                if told {
+                    let reason = whatsapp_rust::wacore::net::DisconnectReason::Unknown;
+                    let end = whatsapp_rust::wacore::types::events::Disconnected::builder()
+                        .reason(reason);
+                    Handler(agent.clone()).handle_event(Arc::new(Event::Disconnected(end.build())));
+                }
+                let rest = Pace(agent.clone()).delay().as_secs() / 60;
+                // Else sends would go out on it, and fail for good.
+                assert!(!run || agent.status.borrow().whatsapp == WhatsApp::Connecting);
+                rest
+            })
+        };
+        assert_eq!(ends(true, true), [0, 0, 0, 15, 0]);
+        assert_eq!(ends(true, false), [0, 0, 0, 15, 0]);
+        assert_eq!(ends(false, false), [0; 5]);
+    }
+
+    /// The real client's own loop, which finds no network.
+    #[tokio::test(start_paused = true)]
+    async fn run_goes_on_every_15_minutes_after_3_failed_tries() {
+        let _one = STATE.lock().await;
+        let (device, mut told) = device();
+        let (agent, bot) = device.build(true).await;
+        DIALS.lock().unwrap().clear();
+        device.start(agent, bot);
+        tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+        let dials = DIALS.lock().unwrap().clone();
+        link::Device::forget(&device).await;
+        let gaps: Vec<_> = dials.windows(2).map(|d| (d[1] - d[0]).as_secs()).collect();
+        assert!(gaps.len() >= 4, "{gaps:?}");
+        assert!(gaps[..2].iter().all(|gap| *gap < 60), "{gaps:?}");
+        assert!(gaps[2..].iter().all(|gap| *gap >= 15 * 60), "{gaps:?}");
+        assert!(told.try_recv().is_err());
+    }
+
+    /// The library is between connections, and has not said so.
+    #[tokio::test(start_paused = true)]
+    async fn no_send_goes_out_while_the_library_is_not_logged_in() {
+        let _one = STATE.lock().await;
+        let (device, _told) = device();
+        let (agent, bot) = device.build(true).await;
+        *device.now.lock().unwrap() = Some((agent.clone(), bot.spawn()));
+        agent
+            .status
+            .send_modify(|s| s.whatsapp = WhatsApp::Connected);
+        let device = Arc::new(device);
+        let number = Number(device.clone());
+        let soon = Duration::from_secs(60);
+        let ready = sender::Number::ready(&number);
+        assert!(tokio::time::timeout(soon, ready).await.is_err());
+        link::Device::forget(&*device).await;
+    }
+
     /// Windows deletes no file that is still open, so an end would never finish.
     #[tokio::test]
     async fn a_device_that_disconnects_lets_go_of_its_session() {
-        let dir = std::env::temp_dir().join(format!("grimstroke-device-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        DIR.set(dir.clone()).unwrap();
-        let journal = Journal::open(Path::new(":memory:")).unwrap();
-        let device = Device {
-            status: watch::Sender::default(),
-            run: mpsc::unbounded_channel().0,
-            journal: Arc::new(Mutex::new(journal)),
-            now: Mutex::default(),
-        };
+        let _one = STATE.lock().await;
+        let (device, _told) = device();
         let (agent, bot) = device.build(true).await;
         install_passkey_surface(&bot.client(), &agent).await;
         let released = bot.client().store_release();
@@ -2025,6 +2210,5 @@ mod tests {
         let soon = Duration::from_millis(100);
         assert!(tokio::time::timeout(soon, released.wait()).await.is_ok());
         assert!(link::Device::forget(&device).await);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
