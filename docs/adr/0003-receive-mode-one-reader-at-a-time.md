@@ -2,6 +2,10 @@
 
 Accepted, 2026-12-21.
 
+A product without the official channel has nothing to read the number for it, so
+grimstroke can now read as well as send, chosen per link. Only one source reads a
+number at a time, because telling two readers' copies apart is not reliable.
+
 Governs: `docs/contract.md`, `src/main.rs`, `src/logic.rs`.
 
 ## Context
@@ -21,10 +25,15 @@ no reader, and needs grimstroke to read too, as WhatsApp Web does.
   receive off.
 - **Only one-to-one chats leave the computer.** Groups, statuses, broadcasts and
   channels are dropped there. WhatsApp's keys never leave it either.
-- **A message leaves grimstroke's disk only once the product has it.** It is
+- **A message leaves grimstroke's disk only once the product has it**, unless a
+  person pairs the computer with another inbox: then it is deleted, so that one
+  business's messages never reach another. It is
   written to disk before WhatsApp is told it arrived, and handed over again
   until the product acknowledges it. A product that is away for hours delays
   messages and never stalls WhatsApp's own connection.
+- **A send whose outcome is not known is never repeated by a machine.** After a
+  crash between sending and hearing back, nothing proves whether the customer
+  got it, so the product is told `unknown` and a person looks.
 - History and the offline backlog are handed over to be read. grimstroke never
   sends because of them.
 - The product and grimstroke speak the versioned [contract](../contract.md),
@@ -46,5 +55,8 @@ no reader, and needs grimstroke to read too, as WhatsApp Web does.
   takes them. The state directory is as private as the session file.
 - While the computer is off, nothing is read. WhatsApp holds the backlog and
   hands it over on reconnect.
-- WhatsApp gives the library no such guarantee for receipts, so a receipt can be
-  lost in a crash. Messages cannot.
+- The library holds back WhatsApp's acknowledgement for ordinary messages only.
+  A crash at the wrong moment can lose a receipt, or a message that failed to
+  decrypt and was asked for again from the phone. History has its own hook, and
+  grimstroke has to keep each notification until its messages are on disk.
+- A computer that dies takes with it what the product had not yet taken.

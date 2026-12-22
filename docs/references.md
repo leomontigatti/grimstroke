@@ -138,8 +138,9 @@ copied into grimstroke.
   cannot send through the number. Single instance: a lock on Unix and its
   equivalent on Windows (`server/accept.rs`).
 - **One SQLite store**, owned by the daemon. whatsapp-rust's `SqliteStore`
-  holds keys and sessions; the outbound queue is a separate table or file of
-  the same process.
+  holds keys and sessions; what is still to hand over, and the record of what was
+  sent, are separate tables or a file of the same process. The outbound queue is
+  the product's ([contract](contract.md#sends-from-the-product-to-whatsapp)).
 - **Signing**: oxidezap ships unsigned and documents the SmartScreen and
   Gatekeeper prompts; Velo's `packaging/windows/SIGNING.md` is the useful read.
   Smart App Control on Windows 11 blocks unsigned apps every time. A

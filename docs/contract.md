@@ -40,7 +40,11 @@ The product answers 200, or 403 when the code is wrong, used or expired:
   only its hash. Pairing an inbox again revokes its earlier token.
 - **Paired again to the same `url`**, grimstroke carries on where it was.
   Paired to another, it first unlinks the number and deletes what was still to
-  hand over, so one inbox's messages never reach another.
+  hand over, so one inbox's messages never reach another. It says so and asks
+  the person at the computer first.
+- **Moving to another computer**: `unlink` first, which finishes the handover.
+  Pairing the new computer revokes the old one's token, and what the old one
+  still held is lost, except for what comes back as history.
 
 ## The connection
 
@@ -55,9 +59,7 @@ The product answers 200, or 403 when the code is wrong, used or expired:
   product answers the bare text `pong`. These two are not JSON. Either side may
   drop a connection silent for 90 seconds.
 - **One connection per inbox.** A new one replaces the old, which the product
-  closes with code 4001. grimstroke stops when its current connection is closed
-  that way: another computer has taken over. Code 4003 means the token was
-  revoked, and is treated as 401.
+  closes. Code 4003 means the token was revoked, and is treated as 401.
 - **Anything else** that ends the connection: grimstroke reconnects, waiting
   from 1 second up to 60, for as long as it takes.
 
@@ -71,6 +73,7 @@ always the whole state, so the latest one replaces the others.
   "type": "status",
   "whatsapp": "linking",
   "reason": null,
+  "link_id": null,
   "receive": true,
   "phone": null,
   "qr": { "code": "2@made-up", "expires_at": 1766361660000 },
@@ -87,10 +90,13 @@ always the whole state, so the latest one replaces the others.
     brings its replacement;
   - `connecting`: linked, and not connected right now;
   - `connected`: sends go out;
+  - `unlinking`: see [Linking](#linking);
   - `stopped`: WhatsApp restricted the number, and `reason` holds the signal. It
     stays so until a person at the computer clears it. Tell them to call for
     help and not to link again.
-- **`receive`** and **`phone`** are those of the current link, or null.
+- **`receive`**, **`phone`** and **`link_id`** are those of the current link, or
+  null. `link_id` is an opaque string, new for every link. Another `phone` than
+  last time is another number: replies queued for the first never go to it.
 - **`history_progress`** goes from 0 to 100 while history arrives after linking,
   as the phone reports it; null when there is none.
 
@@ -104,15 +110,18 @@ messages are late and replies are waiting.
 ```
 
 Starts a link, with receive mode on or off. The product sends it only after the
-business has accepted that this is unofficial and can get the number banned.
-Ignored unless `whatsapp` is `unlinked`. After `qr_expired`, a person asks again.
+business has accepted that this is unofficial and can get the number banned, and
+with `receive` true only when nothing else reads the number for it. Ignored unless `whatsapp` is `unlinked`. After `qr_expired`, a person asks again.
 
 ```json
 { "type": "unlink" }
 ```
 
-Unlinks the device on the phone and deletes the session and anything still to
-hand over. Changing `receive` is an `unlink`, then a `link`.
+Unlinks the device on the phone, then finishes the handover, media included, and
+deletes the session. `whatsapp` is `unlinking` until all of it is done, however
+long WhatsApp or the product is away. Changing `receive` is an `unlink`, then a
+`link`. Ignored while `stopped`. A number unlinked on the phone goes through the
+same `unlinking`.
 
 ## Handover: from WhatsApp to the product
 
@@ -153,13 +162,15 @@ at a time, and waits for each to be acknowledged:
 Until then grimstroke keeps them, and sends them again after a reconnect, maybe
 grouped differently under another `seq`. So:
 
-- **An item can arrive twice.** A message is the same one when `chat_id`,
-  `from_me` and `message_id` all match: ids alone are not unique. The other
-  items are safe to apply twice.
+- **An item can arrive twice.** Three fields together name a message: `chat_id`,
+  `from_me` and `message_id`. Ids alone are not unique. The other items are safe
+  to apply twice.
 - **Order**: show messages by `at`, then by arrival. History arrives after, and
   mixed with, new messages. An edit, a deletion, a reaction or a receipt can
   arrive before its message: keep it until then.
 - **An item or a field the product does not know** is ignored and acknowledged.
+  An item it cannot store is its own to set aside and acknowledge: one bad item
+  must not hold up the rest.
 
 What is dropped on the computer: groups, statuses, broadcasts and channels. A
 message grimstroke itself sent is not handed over; its receipts are.
@@ -168,11 +179,13 @@ message grimstroke itself sent is not handed over; its receipts are.
 
 Comes before the first item of its chat, and again when something changes.
 
-- **`chat_id`** is an opaque string, the same after unlinking and linking again.
+- **`chat_id`** is an opaque string that names a contact, across links too.
 - **`phone`** and **`name`** (the name the contact chose on WhatsApp) can be
   null: WhatsApp does not always give them.
-- **`replaces`** lists earlier `chat_id`s now known to be this same contact.
-  The product moves their messages here, and keeps this id from then on.
+- **`replaces`** lists other `chat_id`s known to be this same contact. The
+  product moves their messages here and remembers the old ids for good: any item
+  can still carry one, so it looks up the current id before matching a message.
+  grimstroke takes either in a `send` or a `read`.
 
 ### `message`
 
@@ -181,11 +194,11 @@ another device. `history` marks what came from the past at linking: it is there
 to be read, and starts nothing. A message that arrived while the computer was
 off is not history, and carries its own `at`. By `kind`:
 
-- `text`: `text`.
+- `text`: `text`. Over 65,536 characters it is cut there, with `truncated` true.
 - `image`: `media`, and `text` for the caption, or null.
 - `document`: `media`, `file_name`, and `text` for the caption, or null.
 - `voice`: `media` and `seconds`.
-- `unsupported`: `what` says which, such as `video`, `sticker`, `location` or
+- `unsupported`: `reason` says why, such as `video`, `sticker`, `location` or
   `undecryptable`. Show that there is something to see on the phone. A later
   copy of the same message with another `kind` replaces it.
 
@@ -200,8 +213,7 @@ off is not history, and carries its own `at`. By `kind`:
 ]
 ```
 
-- `from_me` and `message_id` name the message acted on. `text` is the new text
-  or caption.
+- The three fields name the message acted on. `text` is the new text or caption.
 - Of two edits to a message, or two reactions by the same side, the later `at`
   wins.
 - `delete` is a deletion for everyone. One made only on the business's own
@@ -217,17 +229,19 @@ off is not history, and carries its own `at`. By `kind`:
 { "media_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "mime": "image/jpeg", "size": 48213 }
 ```
 
-`media_id` is the SHA-256 of the file, in lowercase hex. The same file has the
-same id in both directions, and either side can check what it got.
+`media_id` is the SHA-256 of the file, in lowercase hex. WhatsApp's message
+carries it, so it is known before the file is. The same file has the same id in
+both directions, and either side can check what it got.
 
 - **To the product**: once the message is acknowledged, grimstroke sends the
   decrypted file with `PUT <url>/media/<media_id>`, with its `Content-Type` and
-  `Content-Length`. Any 2xx means stored for good, and a repeat gets the same.
-  A 413 or 415 is a refusal; after any other failure it tries again.
+  `Content-Length`. grimstroke keeps the file, or the means to fetch it, until
+  the answer. Any 2xx means stored for good, and a repeat gets the same. A 413 or 415 is a refusal; after any other failure it tries again.
 - **When it cannot**, it hands over
   `{ "type": "media_unavailable", "media_id": "…", "reason": "expired" }`.
   `reason` is `expired` (WhatsApp no longer has it, common in history),
-  `too_large` (over 64 MiB), `refused` or `failed`.
+  `too_large` (over 64 MiB), `refused` or `failed`. A file the product already
+  has stays.
 - **From the product**: `GET <url>/media/<media_id>`, from before the send that
   names it until its result.
 
@@ -239,6 +253,7 @@ same id in both directions, and either side can check what it got.
 ```json
 {
   "type": "send",
+  "link_id": "made-up-link",
   "chat_id": "lid:123456789",
   "message_id": "3EB0A1B2C3D4E5F6A7B8C9",
   "kind": "text",
@@ -260,13 +275,24 @@ same id in both directions, and either side can check what it got.
   `chat_id` is `pn:` and the phone.
 - **It takes seconds**: grimstroke spaces sends and shows "typing…" first. No
   result means not yet, never failed.
-- **After a reconnect**, the product sends the unanswered `send` again, with the
-  same `message_id`. If it had already gone out, grimstroke only repeats the
-  result; the customer never sees it twice.
-- **`status`** is `sent` or `failed`, and final. A failure has an `error`:
-  `unknown_chat`, `invalid`, `media_unavailable`, `not_sent` (it never left the
-  computer) or `rejected` (by WhatsApp, with its `code`). To try again, a person sends it as a new
-  message with a new `message_id`.
+- **`status`** is final:
+  - `sent`: WhatsApp accepted it.
+  - `failed`: it did not go out. `error` is `unknown_chat`, `invalid`,
+    `media_unavailable`, `stale_link`, `not_sent` (it never left the computer)
+    or `rejected` (by WhatsApp, with its `code`).
+  - `unknown`: it may have gone out. grimstroke or the network died between
+    sending and hearing back. Nobody sends it again on their own: a person looks
+    at the phone first. A receipt for it later proves it went out.
+
+  To try again, a person sends a new message with a new `message_id`.
+- **After the WebSocket reconnects**, the product sends the unanswered `send`
+  again, unchanged. grimstroke records each one before sending it, so it repeats
+  the result, or answers `unknown`, and never sends it a second time. When only
+  WhatsApp drops, the product waits: the result still comes.
+- **`link_id`** is the one in `status`, and any other fails with `stale_link`.
+  The record of what was sent ends with its link, so when `link_id` changes, an
+  unanswered `send` is `unknown` and is not sent again. Replies never handed to
+  grimstroke go out under the new `link_id` if `phone` is the same.
 - When `whatsapp` becomes `stopped`, the rest of the queue stays in the product.
 
 ## Read receipts
@@ -274,15 +300,18 @@ same id in both directions, and either side can check what it got.
 Only with receive on, when a person opened the chat, never by itself:
 
 ```json
-{ "type": "read", "chat_id": "lid:123456789", "message_ids": ["3AADF8441347E8571C10"] }
+{ "type": "read", "link_id": "made-up-link", "chat_id": "lid:123456789", "message_ids": ["3AADF8441347E8571C10"] }
 ```
 
 ```json
 { "type": "read_done", "chat_id": "lid:123456789", "message_ids": ["3AADF8441347E8571C10"] }
 ```
 
-At most 256 ids, all of messages the contact sent. The product sends it again
-after a reconnect if `read_done` did not come. The number never shows as online.
+At most 256 ids, all of messages the contact sent. `read_done` means there is
+nothing left to do: WhatsApp was told, or never can be (an unknown message, an
+old `link_id`). Until then grimstroke holds it while WhatsApp is away, and the
+product sends it again after the WebSocket reconnects. The number never shows as
+online.
 
 ## Versions
 

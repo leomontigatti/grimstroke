@@ -57,8 +57,8 @@ A finding in one of these areas is the owner's call:
 
 Where this code gets hurt, for the correctness brief: a NACK missed because
 `send()` returned `Ok` (the code arrives only on the `ServerAck` event for our
-id); `available` presence sent by the library's default policy; acting on the
-offline backlog or history after a reconnect; a reconnect loop that never
+id); `available` presence sent by the library's default policy; sending because
+of the offline backlog or history (handing them over is receive mode's job); a reconnect loop that never
 stops, or that restarts after a stop signal; a second client on the same
 session; a full number, a JID or text reaching a log line, including through
 the library's own messages and error strings; a target that is a group,
