@@ -220,10 +220,15 @@ impl<N: Number> Sender<N> {
     /// Its time only runs while WhatsApp is connected, over as many connections as that
     /// takes: the other sends wait too.
     async fn find_chat(&self, chat_id: &str) -> rusqlite::Result<Result<(), SendError>> {
-        let (mut seen, mut left) = (None, HISTORY);
+        let look = Duration::from_secs(1);
+        let (mut seen, mut left, mut on) = (None, HISTORY, None);
         loop {
-            if self.number.ready().await.is_none() {
+            let Some(connection) = self.number.ready().await else {
                 return Ok(Err(SendError::NotSent));
+            };
+            // One that dropped meanwhile was not there all that time.
+            if on.replace(connection) == Some(connection) {
+                left = left.saturating_sub(look);
             }
             let (progress, receive) = {
                 let status = self.status.borrow();
@@ -240,9 +245,7 @@ impl<N: Number> Sender<N> {
             if !receive || !coming || left.is_zero() {
                 return Ok(Err(SendError::UnknownChat));
             }
-            let look = Duration::from_secs(5);
             sleep(look).await;
-            left = left.saturating_sub(look);
         }
     }
 
@@ -712,18 +715,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unknown_chat_has_its_time_connected_and_no_more() {
         let away = Arc::<AtomicBool>::default();
-        let mut test = test_with(|number| number.away = away.clone());
+        let connection = Arc::<AtomicU64>::default();
+        let mut test = test_with(|number| {
+            (number.away, number.connection) = (away.clone(), connection.clone());
+        });
         test.journal.lock().unwrap().set_receive(true).unwrap();
         test.put(json!({"chat_id": "lid:2"}));
-        let minutes = |n: u64| sleep(Duration::from_secs(n * 60));
-        for _ in 0..3 {
-            minutes(3).await;
+        let seconds = |n: u64| sleep(Duration::from_secs(n));
+        // 9 minutes in all.
+        for up in [&[180; 2][..], &[3; 60]].concat() {
+            seconds(up).await;
             away.store(true, Ordering::SeqCst);
-            minutes(60).await;
+            seconds(600).await;
+            connection.fetch_add(1, Ordering::SeqCst);
             away.store(false, Ordering::SeqCst);
         }
         assert!(test.answers.try_recv().is_err());
-        minutes(2).await;
+        seconds(6 * 60).await;
         assert!(test.answers.try_recv().unwrap().contains("unknown_chat"));
     }
 

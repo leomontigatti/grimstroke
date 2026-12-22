@@ -318,6 +318,16 @@ impl Agent {
             }
         });
     }
+    /// The connection ended: what waits for the next one must not go out on this one.
+    fn cut_off(&self) {
+        self.set_online(false);
+        if self.run.is_some()
+            && let Some(journal) = self.journal.get()
+            && let Err(e) = journal.lock().unwrap().history_cut_off()
+        {
+            error("journal write failed", json!({"err": sqlite_code(&e)}));
+        }
+    }
     /// Journals what the library's hooks do not cover: it does not hold back
     /// WhatsApp's ack for these, so a failed write loses them.
     fn journal_event(&self, entry: Option<receive::Entry>) {
@@ -449,12 +459,21 @@ struct Pace(Arc<Agent>);
 
 impl whatsapp_rust::ConnectAdmission for Pace {
     fn delay(&self) -> Duration {
-        let mut st = self.0.st.lock().unwrap();
+        // The other commands have their own limit.
+        if self.0.run.is_none() {
+            return Duration::ZERO;
+        }
         // The library says nothing of some ends, and then tries again at once.
-        let unsaid = st.connected_at.take().map(|at| at.elapsed());
-        let lasted = unsaid.unwrap_or(std::mem::take(&mut st.lasted));
-        let rest = st.reconnects.next(lasted);
-        drop(st);
+        let unsaid = self.0.st.lock().unwrap().connected_at.take();
+        if unsaid.is_some() {
+            self.0.cut_off();
+        }
+        let rest = {
+            let mut st = self.0.st.lock().unwrap();
+            let said = std::mem::take(&mut st.lasted);
+            let lasted = unsaid.map_or(said, |at| at.elapsed());
+            st.reconnects.next(lasted)
+        };
         if !rest.is_zero() {
             warn("connections do not last", json!({"next_try_in": ms(rest)}));
         }
@@ -492,13 +511,8 @@ impl EventHandler for Handler {
                     "disconnected",
                     json!({"reason": format!("{:?}", d.reason), "n": n, "t": a.t()}),
                 );
-                a.set_online(false);
+                a.cut_off();
                 if a.run.is_some() {
-                    if let Some(journal) = a.journal.get()
-                        && let Err(e) = journal.lock().unwrap().history_cut_off()
-                    {
-                        error("journal write failed", json!({"err": sqlite_code(&e)}));
-                    }
                     let mut st = a.st.lock().unwrap();
                     st.lasted = st
                         .connected_at
@@ -2114,17 +2128,33 @@ mod tests {
     }
 
     #[test]
-    fn an_end_the_library_does_not_tell_of_counts_by_how_long_it_was_up() {
+    fn an_end_counts_by_how_long_it_was_up_told_by_the_library_or_not() {
         use whatsapp_rust::ConnectAdmission as _;
-        let agent = Agent::with(watch::Sender::default(), None);
-        let pace = Pace(agent.clone());
-        let up_for = |seconds| {
-            let at = Instant::now().checked_sub(Duration::from_secs(seconds));
-            agent.st.lock().unwrap().connected_at = Some(at.unwrap());
-            pace.delay().as_secs() / 60
+        let ends = |run: bool, told: bool| {
+            let (link, _told) = mpsc::unbounded_channel();
+            let agent = Agent::with(watch::Sender::default(), run.then_some(link));
+            [180, 180, 180, 180, 601].map(|seconds| {
+                agent
+                    .status
+                    .send_modify(|s| s.whatsapp = WhatsApp::Connecting);
+                agent.set_online(true);
+                let at = Instant::now().checked_sub(Duration::from_secs(seconds));
+                agent.st.lock().unwrap().connected_at = Some(at.unwrap());
+                if told {
+                    let reason = whatsapp_rust::wacore::net::DisconnectReason::Unknown;
+                    let end = whatsapp_rust::wacore::types::events::Disconnected::builder()
+                        .reason(reason);
+                    Handler(agent.clone()).handle_event(Arc::new(Event::Disconnected(end.build())));
+                }
+                let rest = Pace(agent.clone()).delay().as_secs() / 60;
+                // Else sends would go out on it, and fail for good.
+                assert!(!run || agent.status.borrow().whatsapp == WhatsApp::Connecting);
+                rest
+            })
         };
-        assert_eq!([180, 180, 180, 180].map(up_for), [0, 0, 0, 15]);
-        assert_eq!(up_for(601), 0);
+        assert_eq!(ends(true, true), [0, 0, 0, 15, 0]);
+        assert_eq!(ends(true, false), [0, 0, 0, 15, 0]);
+        assert_eq!(ends(false, false), [0; 5]);
     }
 
     /// The real client's own loop, which finds no network.
