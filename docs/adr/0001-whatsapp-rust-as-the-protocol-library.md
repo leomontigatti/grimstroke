@@ -3,7 +3,7 @@
 Accepted, 2026-12-20.
 
 Governs: `Cargo.toml` (the exact `whatsapp-rust` pin), `rust-toolchain.toml`,
-`src/main.rs`, and CI's Windows and macOS jobs.
+`src/main.rs`, `.github/workflows/release.yml`, and CI's Windows and macOS jobs.
 
 ## Context
 

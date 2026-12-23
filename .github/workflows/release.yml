@@ -1,9 +1,8 @@
 # The Windows program people install, `grimstroke.exe`, with its SHA-256 beside it.
 #   - A pushed tag `v<version>`, the version in Cargo.toml, publishes both as
 #     that version's GitHub release. A release is never replaced: a second run
-#     for the same tag fails. Before that, GitHub attests that the program came
-#     from this workflow and commit: a public record that cannot be deleted,
-#     which is why the other runs make none.
+#     for the same tag fails. The program is attested first: that leaves an entry
+#     in a public log nobody can delete, so the other runs make none.
 #   - A manual run, or a PR that changes this file, publishes nothing: the two
 #     files stay as an artifact of the run.
 #
@@ -83,7 +82,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      # The attestation: the run's identity, and storing the signed statement.
+      # Both for the attestation; the token is the identity it is signed with.
       id-token: write
       attestations: write
     steps:
@@ -91,6 +90,19 @@ jobs:
         with:
           name: grimstroke-windows
           path: dist
+      # Before the attestation, which cannot be taken back.
+      - name: the file is whole and the release is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check --strict grimstroke.exe.sha256)
+          releases="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "::error::$GITHUB_REF_NAME is already released"
+            exit 1
+          fi
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/grimstroke.exe
@@ -99,8 +111,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          (cd dist && sha256sum --check --strict grimstroke.exe.sha256)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
             --notes "Installing it on Windows, and checking the file: see the README." \
             dist/grimstroke.exe dist/grimstroke.exe.sha256

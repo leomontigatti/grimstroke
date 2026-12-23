@@ -117,9 +117,15 @@ browser control, Smart App Control.
    (Get-FileHash grimstroke.exe).Hash -eq (-split (Get-Content grimstroke.exe.sha256))[0]
    ```
 
-   That proves the download is whole. To prove it was built here, from this source, run
-   `gh attestation verify grimstroke.exe --repo leomontigatti/grimstroke` on a computer
-   with the [GitHub CLI](https://cli.github.com) signed in.
+   That shows the program matches the checksum beside it. To check that this
+   repository's release workflow published it, from the tag of that version, use a
+   computer with the [GitHub CLI](https://cli.github.com) signed in, with the version
+   you downloaded:
+
+   ```powershell
+   $version = "v0.0.1"
+   gh attestation verify grimstroke.exe --repo leomontigatti/grimstroke --signer-workflow leomontigatti/grimstroke/.github/workflows/release.yml --source-ref "refs/tags/$version"
+   ```
 
    Only then take off the mark Windows puts on a download, or a warning can hold
    grimstroke back at sign-in: `Unblock-File grimstroke.exe`.
