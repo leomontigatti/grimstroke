@@ -104,13 +104,26 @@ connects refused).
 
 ## Install on Windows, by hand
 
-Needs no administrator. The program is not signed, so SmartScreen warns once, and a
-computer with Smart App Control on refuses it.
+Needs no administrator. The program is not signed, so SmartScreen may warn about it, and
+a computer with Smart App Control on may refuse it: look first under Windows Security, App &
+browser control, Smart App Control.
 
-1. On a computer with Rust and the MSVC Build Tools, run
+1. On the office computer, download `grimstroke.exe` and `grimstroke.exe.sha256` from the
+   [latest release](https://github.com/leomontigatti/grimstroke/releases/latest). In
+   PowerShell, in the folder they are in, check that the download is whole. It must say
+   `True`:
+
+   ```powershell
+   (Get-FileHash grimstroke.exe).Hash -eq (-split (Get-Content grimstroke.exe.sha256))[0]
+   ```
+
+   Only then take off the mark Windows puts on a download, or a warning can hold
+   grimstroke back at sign-in: `Unblock-File grimstroke.exe`.
+
+   To build it instead, on a computer with Rust and the MSVC Build Tools, run
    `cargo build --release --locked`. It makes `target\release\grimstroke.exe`.
-2. On the office computer, in PowerShell, make two folders. The second will hold the
-   number's keys and customers' messages: only this user can read it there.
+2. In PowerShell, make two folders. The second will hold the number's keys and
+   customers' messages: only this user can read it there.
 
    ```powershell
    mkdir "$env:LOCALAPPDATA\Programs\grimstroke", "$env:LOCALAPPDATA\grimstroke"
@@ -141,7 +154,9 @@ Later, set both variables of step 3 again in the new window, then:
 
 - **To end it**: `taskkill /IM grimstroke.exe /F`, which ends every grimstroke on the
   computer. What is on disk survives that.
-- **To update it**: end it, replace `grimstroke.exe`, and run `& $g --dir $d start`.
+- **To update it**: delete the two files of the last download, or the browser saves the new
+  ones under other names and step 1 checks the old. Do step 1 again, end grimstroke,
+  copy the new `grimstroke.exe` over the installed one, and run `& $g --dir $d start`.
 - **To remove it**: unlink the number from the product and wait until it says so, run
   `& $g --dir $d autostart off`, end it, and delete both folders. After a stop signal
   it no longer unlinks: remove the device on the phone, under Linked devices, instead.

@@ -1,0 +1,98 @@
+# The Windows program people install, `grimstroke.exe`, with its SHA-256 beside it.
+#   - A pushed tag `v<version>`, the version in Cargo.toml, publishes both as
+#     that version's GitHub release. A release is never replaced: a second run
+#     for the same tag fails.
+#   - A manual run, or a PR that changes this file, publishes nothing: the two
+#     files stay as an artifact of the run.
+#
+# The build runs the dependencies' own build scripts, so it only reads the
+# repository; the job that can write a release runs none of that code. No cache:
+# what ships is compiled from the lockfile alone.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: the tag is the version in Cargo.toml
+        # Read on every run, so a PR proves the reading. `-j`: with `-r`, jq on
+        # Windows ends the line in CRLF and the CR stays in the variable.
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 --locked | jq -j '.packages[0].version')"
+          printf 'version: %q\n' "$version"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+      - run: cargo build --release --locked
+      # The CI tests cover the debug build; these two are about the file that ships.
+      - name: the program starts, and needs no Visual C++ runtime
+        run: |
+          set -euo pipefail
+          target/release/grimstroke.exe --dir "$(mktemp -d)" status
+          if grep -aqi 'vcruntime140\.dll' target/release/grimstroke.exe; then
+            echo "::error::grimstroke.exe needs the Visual C++ runtime"
+            exit 1
+          fi
+      - name: SHA-256
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp target/release/grimstroke.exe dist/
+          cd dist
+          sha256sum --binary grimstroke.exe | tee grimstroke.exe.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grimstroke-windows
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: grimstroke-windows
+          path: dist
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check --strict grimstroke.exe.sha256)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Installing it on Windows, and checking the file: see the README." \
+            dist/grimstroke.exe dist/grimstroke.exe.sha256
