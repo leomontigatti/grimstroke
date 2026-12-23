@@ -159,7 +159,8 @@ copied into grimstroke.
   Smart App Control on Windows 11 blocks unsigned apps every time. A
   trusted-CA certificate gets past it; SmartScreen reputation still builds
   slowly, even for EV certificates. The Microsoft Store is not an option for a
-  third-party WhatsApp client. The plan: an OV code-signing certificate (cloud
+  third-party WhatsApp client. The plan, for when
+  [ADR-0001](adr/0001-whatsapp-rust-as-the-protocol-library.md) calls for it: an OV code-signing certificate (cloud
   HSM), signed in CI with `signtool` and an RFC 3161 timestamp, plus version
   metadata in the binary (display only, not trust).
 - **Windows installer without admin** (Velo's `crates/setup`, one binary that

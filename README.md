@@ -117,6 +117,10 @@ browser control, Smart App Control.
    (Get-FileHash grimstroke.exe).Hash -eq (-split (Get-Content grimstroke.exe.sha256))[0]
    ```
 
+   That proves the download is whole. To prove it was built here, from this source, run
+   `gh attestation verify grimstroke.exe --repo leomontigatti/grimstroke` on a computer
+   with the [GitHub CLI](https://cli.github.com) signed in.
+
    Only then take off the mark Windows puts on a download, or a warning can hold
    grimstroke back at sign-in: `Unblock-File grimstroke.exe`.
 

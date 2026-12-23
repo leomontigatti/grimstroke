@@ -40,5 +40,8 @@ references for the product's shape (see [references](../references.md)).
   versions, and the protocol changes under all of these libraries.
 - If whatsapp-rust fails the coexistence test, whatsmeow is the fallback. A Go
   version of the throwaway prototype already exists.
-- Binaries need code signing before customers install them: unsigned builds
-  trip Windows SmartScreen, and Smart App Control refuses them.
+- Binaries are not code-signed while they go to a few known computers that the
+  owner sets up (decided 2026-12-23): each release carries a SHA-256 and a GitHub
+  attestation instead. SmartScreen may warn, and Smart App Control may refuse
+  them. A certificate is needed once a computer has Smart App Control on, or
+  people the owner does not know install grimstroke.
