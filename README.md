@@ -118,7 +118,7 @@ browser control, Smart App Control.
    ```
 
    That shows the program matches the checksum beside it. To check that this
-   repository's release workflow published it, from the tag of that version, use a
+   repository's release workflow attested it, for the tag of that version, use a
    computer with the [GitHub CLI](https://cli.github.com) signed in, with the version
    you downloaded:
 
