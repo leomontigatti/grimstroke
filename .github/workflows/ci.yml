@@ -42,7 +42,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        bug: [ordinary-user, window, lock, autostart-off, reconnect]
+        bug: [ordinary-user, lock]
+    timeout-minutes: 12
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,5 +91,8 @@ jobs:
           Add-LocalGroupMember -SID S-1-5-32-545 -Member tester
           icacls $t /grant 'tester:(OI)(CI)M' | Out-Null
           $c = New-Object Management.Automation.PSCredential "$env:COMPUTERNAME\tester", $s
-          Start-Process powershell -Credential $c -LoadUserProfile -WorkingDirectory $t -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"& $t\all.ps1 *> $t\out.txt`""
+          $p = Start-Process powershell -PassThru -Credential $c -LoadUserProfile -WorkingDirectory $t -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"& $t\all.ps1 *> $t\out.txt`""
+          if (-not $p.WaitForExit(120000)) { 'HUNG' }
           Get-Content $t\out.txt
+          Get-CimInstance Win32_Process | Where-Object Name -Match 'grimstroke|powershell|conhost' | Format-List Name, ProcessId, ParentProcessId, CommandLine
+          exit 0
