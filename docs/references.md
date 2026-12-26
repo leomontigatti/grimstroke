@@ -70,7 +70,8 @@ watched receipts on Linux, in December 2026. What it showed about the library:
   connect.
   `run` drops WhatsApp and stays with the product, to tell it, until it is ended.
 - **One client**: an exclusive `std::fs::File::try_lock` on `agent.lock`, which
-  works on Windows too, where `flock` does not exist.
+  works on Windows too, where `flock` does not exist. `run` waits up to 2 s for it,
+  since `status` holds it for a moment; the other commands give up at once.
 - **Passkey**: a `CallbackAuthenticator` is registered. When WhatsApp asks for a
   passkey it logs the request (relying party, user-verification mode, number of
   allowed credentials) and refuses, and `link` exits with code 3. The passkey

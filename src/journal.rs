@@ -4,7 +4,7 @@
 
 use crate::contract::{Item, Unavailable};
 use crate::receive::{Contact, Entry, history};
-use rusqlite::{Connection, OptionalExtension as _, Result, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Result, Transaction, params};
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -487,14 +487,24 @@ impl Journal {
         Arc::strong_count(&self.imports) > 1
     }
 
+    /// `waiting`, of a journal another process has open: nothing is written.
+    pub fn waiting_in(path: &Path) -> Result<i64> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        count_waiting(&db)
+    }
+
     /// How much the product has yet to take: items, and files of those it took.
     pub fn waiting(&self) -> Result<i64> {
-        self.db.query_row(
-            "SELECT (SELECT COUNT(*) FROM item) + (SELECT COUNT(DISTINCT media_id) FROM media)",
-            [],
-            |r| r.get(0),
-        )
+        count_waiting(&self.db)
     }
+}
+
+fn count_waiting(db: &Connection) -> Result<i64> {
+    db.query_row(
+        "SELECT (SELECT COUNT(*) FROM item) + (SELECT COUNT(DISTINCT media_id) FROM media)",
+        [],
+        |r| r.get(0),
+    )
 }
 
 /// Writes a history chunk's messages, then settles its notification. Locks for one

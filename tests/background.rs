@@ -19,6 +19,29 @@ fn grimstroke(dir: &Path, args: &[&str]) -> Command {
     command
 }
 
+fn status(dir: &Path) -> String {
+    let status = grimstroke(dir, &["status"]).output().unwrap();
+    String::from_utf8(status.stdout).unwrap()
+}
+
+#[test]
+fn run_waits_for_who_holds_the_lock_for_a_moment() {
+    let dir = scratch("lock");
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let lock = std::fs::File::create(dir.join("state/agent.lock")).unwrap();
+    lock.lock().unwrap();
+    // Not paired: it says so once it has the lock, and ends.
+    let run = grimstroke(&dir, &["run"]).stdout(Stdio::piped()).spawn();
+    let mut run = run.unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let waits = run.try_wait().unwrap().is_none();
+    drop(lock);
+    let said = run.wait_with_output().unwrap().stdout;
+    std::fs::remove_dir_all(dir).unwrap();
+    let said = String::from_utf8(said).unwrap();
+    assert!(waits && said.contains("not paired"), "{said}");
+}
+
 #[test]
 fn start_leaves_run_in_the_background() {
     let dir = scratch("start");
@@ -41,13 +64,12 @@ fn start_leaves_run_in_the_background() {
     let pid = said.split(r#""pid":"#).nth(1).expect(&said);
     let pid: String = pid.chars().take_while(char::is_ascii_digit).collect();
 
+    // From the start: asking takes the lock for a moment, and `run` has to wait for it.
     let until = Instant::now() + Duration::from_secs(20);
-    // `run` makes it once it has the lock; asking `status` before would take that.
-    while !dir.join("state/journal.sqlite").exists() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
+    let mut told = String::new();
+    while !told.contains(r#""running":true"#) && Instant::now() < until {
+        told = status(&dir);
     }
-    let status = grimstroke(&dir, &["status"]).output().unwrap();
-    let running = String::from_utf8_lossy(&status.stdout).contains("another grimstroke");
     let log = std::fs::read_to_string(dir.join("state/agent.log")).unwrap_or_default();
     let end = if cfg!(windows) {
         Command::new("taskkill").args(["/PID", &pid, "/F"]).output()
@@ -55,10 +77,23 @@ fn start_leaves_run_in_the_background() {
         Command::new("kill").arg(&pid).output()
     };
     let ended = end.unwrap().status.success();
+    // What `run` left behind says it is there. The lock can outlive it for a moment.
+    let mut after = told.clone();
+    while after.contains(r#""running":true"#) && Instant::now() < until {
+        after = status(&dir);
+    }
     // On Windows it may still hold them for a moment.
     let _ = std::fs::remove_dir_all(dir);
     assert!(start.wait().unwrap().success(), "{said}");
-    assert!(running, "{log}");
+    for state in [
+        r#""running":true"#,
+        r#""whatsapp":"unlinked""#,
+        r#""product_connected":false"#,
+        r#""to_hand_over":0"#,
+    ] {
+        assert!(told.contains(state), "{told}{log}");
+    }
+    assert!(after.contains(r#""running":false"#), "{after}");
     assert!(ended, "{log}");
     assert!(closed.is_ok(), "run holds the output of start");
 }
