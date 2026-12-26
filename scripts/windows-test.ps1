@@ -351,8 +351,11 @@ function Test-Install {
     Step 'a second run is refused, and a second start gives up' {
         $first = (Get-Run).ProcessId
         Assert-NoNumber
-        $null = & $g --dir $d run
-        if ($LASTEXITCODE -ne 1) { throw "the second run ended with $LASTEXITCODE" }
+        $run = Start-Process $g "--dir `"$d`" run" -WindowStyle Hidden -PassThru
+        # Without it the exit code is lost.
+        $null = $run.Handle
+        if (-not $run.WaitForExit(15000)) { $run.Kill(); throw 'the second run was not refused' }
+        if ($run.ExitCode -ne 1) { throw "the second run ended with $($run.ExitCode)" }
         $second = (Start-Grimstroke).pid
         Wait-Until 'the second start to give up' 15 { -not (Get-Process -Id $second -ErrorAction SilentlyContinue) }
         if ((Get-Run).ProcessId -ne $first) { throw 'the first one is gone' }

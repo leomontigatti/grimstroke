@@ -90,6 +90,7 @@ jobs:
       # `cargo test` built; the Release workflow is what starts the one that ships.
       - name: the hand install, driven by scripts/windows-test.ps1
         shell: powershell
+        timeout-minutes: 5
         run: |
           function Test-Script([int]$expected, [string[]]$with) {
             Write-Host "`n=== windows-test.ps1 $with"
@@ -106,27 +107,27 @@ jobs:
 
           Write-Host 'It has to refuse a grimstroke that was there before, and leave it alone.'
           mkdir $data | Out-Null
-          Test-Script 1 -Download, $download
-          Test-Script 1 -Remove
+          Test-Script 1 '-Download', $download
+          Test-Script 1 '-Remove'
           if (-not (Test-Path $data)) { throw 'it deleted a folder it did not make' }
           Remove-Item $data
 
           Write-Host 'It has to fail on a wrong checksum, and install nothing.'
           "$('0' * 64) *grimstroke.exe" | Set-Content "$exe.sha256"
-          Test-Script 1 -Download, $download
+          Test-Script 1 '-Download', $download
           if (Test-Path $data) { throw 'it installed a file with a wrong checksum' }
 
           "$((Get-FileHash $exe).Hash.ToLower()) *grimstroke.exe" | Set-Content "$exe.sha256"
-          Test-Script 0 -Download, $download
-          Test-Script 0 -StillRunning
+          Test-Script 0 '-Download', $download
+          Test-Script 0 '-StillRunning'
           Write-Host 'Nobody signed out, so this one has to fail.'
-          Test-Script 1 -AfterSignIn
+          Test-Script 1 '-AfterSignIn'
           Write-Host 'What signing out and in does: it ends, and Windows runs the sign-in line.'
           taskkill /IM grimstroke.exe /F
           $line = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).grimstroke
           $null = (New-Object -ComObject WScript.Shell).Run($line, 1, $true)
-          Test-Script 0 -AfterSignIn
-          Test-Script 0 -Remove
+          Test-Script 0 '-AfterSignIn'
+          Test-Script 0 '-Remove'
 
   actions-gate:
     name: actions-gate
