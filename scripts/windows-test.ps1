@@ -243,7 +243,7 @@ function Assert-NoWindow {
 
 # `status` tells only of the one that holds the lock, so this reads the log.
 function Assert-OnlyOne {
-    function Get-Logged($what) { @(Select-String "$d\agent.log" -SimpleMatch $what).Count }
+    function Get-Logged($what) { @(Select-String -Path "$d\agent.log" -SimpleMatch -Pattern $what).Count }
     $first = (Get-Run).ProcessId
     $connected = Get-Logged '"product connected"'
     Assert-NoNumber
