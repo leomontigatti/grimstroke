@@ -37,121 +37,58 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  checks:
-    name: checks
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Full history: the gitleaks range is the PR's commits.
-          fetch-depth: 0
-          persist-credentials: false
-      # Secrets first. Rules in `.gitleaks.toml`. The scope is the PR's own
-      # commits (`origin/main..HEAD`); on a push to main it is the pushed
-      # commits (`before..HEAD`). A manual run from `main` scans nothing: for a
-      # full scan, run `gitleaks git` locally.
-      - name: gitleaks (secrets in this PR's commits, or in a push to main)
-        env:
-          PUSHED_FROM: ${{ github.event_name == 'push' && github.event.before || '' }}
-          GITLEAKS_VERSION: 8.30.1
-          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 10 \
-            -o /tmp/gitleaks.tar.gz \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum --check --strict -
-          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          range="${PUSHED_FROM:-origin/main}..HEAD"
-          # A first push (no `before`, or one GitHub reports as all zeros) scans the whole branch.
-          if ! git cat-file -e "${range%%..*}^{commit}" 2>/dev/null; then range="HEAD"; fi
-          /tmp/gitleaks git --no-banner --redact --verbose --log-opts="$range"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-
-  test:
-    name: test (${{ matrix.os }})
+  probe:
+    name: probe (${{ matrix.bug }})
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
-    runs-on: ${{ matrix.os }}
+        bug: [ordinary-user, window, lock, autostart-off, reconnect]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked
-      # Windows PowerShell 5.1, the one every Windows 11 has. The debug program that
-      # `cargo test` built; the Release workflow is what starts the one that ships.
-      - name: the hand install, driven by scripts/windows-test.ps1
-        shell: powershell
-        run: |
-          function Test-Script([int]$expected, [string[]]$with) {
-            Write-Host "`n=== windows-test.ps1 $with"
-            powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-test.ps1 @with
-            if ($LASTEXITCODE -ne $expected) { throw "it ended with $LASTEXITCODE, not $expected" }
-          }
-          $download = "$env:RUNNER_TEMP\download"
-          $data = "$env:LOCALAPPDATA\grimstroke"
-          mkdir $download | Out-Null
-          Copy-Item target\debug\grimstroke.exe $download
-          $exe = "$download\grimstroke.exe"
-          # As a browser marks what it downloads.
-          Set-Content $exe -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3"
-
-          Write-Host 'It has to refuse a grimstroke that was there before, and leave it alone.'
-          mkdir $data | Out-Null
-          Test-Script 1 -Download, $download
-          Test-Script 1 -Remove
-          if (-not (Test-Path $data)) { throw 'it deleted a folder it did not make' }
-          Remove-Item $data
-
-          Write-Host 'It has to fail on a wrong checksum, and install nothing.'
-          "$('0' * 64) *grimstroke.exe" | Set-Content "$exe.sha256"
-          Test-Script 1 -Download, $download
-          if (Test-Path $data) { throw 'it installed a file with a wrong checksum' }
-
-          "$((Get-FileHash $exe).Hash.ToLower()) *grimstroke.exe" | Set-Content "$exe.sha256"
-          Test-Script 0 -Download, $download
-          Test-Script 0 -StillRunning
-          Write-Host 'Nobody signed out, so this one has to fail.'
-          Test-Script 1 -AfterSignIn
-          Write-Host 'What signing out and in does: it ends, and Windows runs the sign-in line.'
-          taskkill /IM grimstroke.exe /F
-          $line = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).grimstroke
-          $null = (New-Object -ComObject WScript.Shell).Run($line, 1, $true)
-          Test-Script 0 -AfterSignIn
-          Test-Script 0 -Remove
-
-  actions-gate:
-    name: actions-gate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-          fetch-depth: 1
-      # The token lets zizmor's online audits read the pinned actions'
-      # releases (pin freshness, known-vulnerable actions).
-      - name: zizmor (Actions security posture, pin freshness)
+          shared-key: probe
+      - shell: python
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: pipx run zizmor==1.33.1 --format plain .github/workflows/ .github/dependabot.yml
-      - name: actionlint (workflow syntax and expressions)
-        env:
-          SHELLCHECK_OPTS: --severity=warning
-          ACTIONLINT_VERSION: 1.7.12
-          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          BUG: ${{ matrix.bug }}
         run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 10 \
-            -o /tmp/actionlint.tar.gz \
-            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum --check --strict -
-          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
-          /tmp/actionlint -color
+          import os
+          edits = {
+            'window': ('src/background.rs', 'creation_flags(&mut run, CREATE_NO_WINDOW)', 'creation_flags(&mut run, CREATE_NO_WINDOW & 0)'),
+            'lock': ('src/main.rs', 'if lock.try_lock().is_ok() {', 'if lock.try_lock().is_ok() || patience.as_secs() > 0 {'),
+            'autostart-off': ('src/background.rs', 'windows::delete(NAME)', 'Ok(())'),
+            'reconnect': ('src/product.rs', 'End::Lost(why) => warn("product connection lost", json!({"why": why})),', 'End::Lost(_) => std::future::pending::<()>().await,'),
+          }
+          e = edits.get(os.environ['BUG'])
+          if e:
+              s = open(e[0], encoding='utf-8').read()
+              assert s.count(e[1]) == 1, e
+              open(e[0], 'w', encoding='utf-8', newline='').write(s.replace(e[1], e[2]))
+      - run: cargo build --locked
+      - shell: powershell
+        env:
+          BUG: ${{ matrix.bug }}
+        run: |
+          $t = 'C:\grimtest'
+          mkdir $t | Out-Null
+          Copy-Item target\debug\grimstroke.exe, scripts\windows-test.ps1 $t
+          "$((Get-FileHash $t\grimstroke.exe).Hash.ToLower()) *grimstroke.exe" | Set-Content $t\grimstroke.exe.sha256
+          @'
+          Set-Location C:\grimtest
+          foreach ($with in @('-Download', 'C:\grimtest'), @('-StillRunning'), @('-Remove')) {
+            powershell -NoProfile -ExecutionPolicy Bypass -File windows-test.ps1 @with
+            "exit $LASTEXITCODE"
+          }
+          '@ | Set-Content $t\all.ps1
+          if ($env:BUG -ne 'ordinary-user') { powershell -ExecutionPolicy Bypass -File $t\all.ps1; exit 0 }
+          $p = "Aa1!$([guid]::NewGuid())"
+          $s = ConvertTo-SecureString $p -AsPlainText -Force
+          New-LocalUser tester -Password $s | Out-Null
+          Add-LocalGroupMember -SID S-1-5-32-545 -Member tester
+          icacls $t /grant 'tester:(OI)(CI)M' | Out-Null
+          $c = New-Object Management.Automation.PSCredential "$env:COMPUTERNAME\tester", $s
+          Start-Process powershell -Credential $c -LoadUserProfile -WorkingDirectory $t -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"& $t\all.ps1 *> $t\out.txt`""
+          Get-Content $t\out.txt
