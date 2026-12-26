@@ -94,7 +94,8 @@ jobs:
         run: |
           function Test-Script([int]$expected, [string[]]$with) {
             Write-Host "`n=== windows-test.ps1 $with"
-            powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-test.ps1 @with
+            # Through a pipe, which closes only if the grimstroke left behind does not hold it.
+            powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-test.ps1 @with | Write-Host
             if ($LASTEXITCODE -ne $expected) { throw "it ended with $LASTEXITCODE, not $expected" }
           }
           $download = "$env:RUNNER_TEMP\download"

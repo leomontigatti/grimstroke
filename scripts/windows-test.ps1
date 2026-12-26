@@ -106,6 +106,17 @@ function Stop-StandIn {
     $script:standIn = $null
 }
 
+# The `run` that stays behind would hold this script's own output open, and whoever
+# captures it, as a coding agent does, would wait until grimstroke ends.
+function Protect-Output {
+    $k = Add-Type -PassThru -Name Handles -Namespace Win -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int which);
+[DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+'@
+    # Input, output and error: HANDLE_FLAG_INHERIT off.
+    foreach ($which in -10, -11, -12) { $null = $k::SetHandleInformation($k::GetStdHandle($which), 1, 0) }
+}
+
 # ---------- what it says ----------
 
 # Its output may be pasted into a public issue.
@@ -422,6 +433,7 @@ function Test-Removal {
 
 try {
     Show-Computer
+    Protect-Output
     switch ($PSCmdlet.ParameterSetName) {
         'Guide' { Show-Guide }
         'Test' { Test-Install }
