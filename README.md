@@ -86,7 +86,7 @@ received on a spare number, from Linux and with a stand-in product. An installer
 later: [references](docs/references.md#the-shape-to-grow-into).
 
 ```sh
-cargo run -- status                       # local session info, no network
+cargo run -- status                       # the session, and what a running `run` is doing; no network
 cargo run -- wamid wamid.HBgL...          # decode a Cloud API wamid, no network
 cargo run -- link                         # link as a device (QR); touches a real number
 cargo run -- link --receive               # the same, in receive mode
@@ -98,7 +98,8 @@ cargo run -- logout                       # unlink and delete the session
 ```
 
 `--dir <path>` sets where the session, the journal, the pairing, `agent.log`, `agent.lock`,
-`stop.json` and its `stop.spare` live (default: the current directory). Exit codes: 0 ok, 1 error, 2 usage,
+`run.json`, `stop.json` and its `stop.spare` live (default: the current directory). At
+5 MiB `agent.log` becomes `agent.1.log`, in place of the one before. Exit codes: 0 ok, 1 error, 2 usage,
 3 passkey required, 4 stop (an enforcement signal; `stop.json` written, later
 connects refused).
 
@@ -157,7 +158,9 @@ browser control, Smart App Control.
 5. `& $g --dir $d autostart on` starts it at each sign-in, and `& $g --dir $d start`
    starts it now. The number is then linked from the product, by scanning its QR.
 
-`agent.log` in the second folder tells how it goes. If it does not start at sign-in,
+`& $g --dir $d status` tells how it is doing: `running`, whether the product is connected
+(`product_connected`) and WhatsApp's state (`whatsapp`). `agent.log` in the second folder
+tells what happened, and `agent.1.log` what came before. If it does not start at sign-in,
 look whether Task Manager's list of startup apps has it disabled.
 
 Later, set both variables of step 3 again in the new window, then:

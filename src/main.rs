@@ -10,9 +10,11 @@ mod contract;
 mod files;
 mod journal;
 mod link;
+mod logfile;
 mod logic;
 mod product;
 mod receive;
+mod running;
 mod sender;
 
 use contract::{Content, MAX_FILE, Qr, SendStatus, Status, Unavailable, WhatsApp};
@@ -48,7 +50,7 @@ const EXIT_PASSKEY: i32 = 3;
 const EXIT_STOP: i32 = 4;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
-static LOGFILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+static LOGFILE: OnceLock<Mutex<Option<logfile::LogFile>>> = OnceLock::new();
 static EXIT: AtomicI32 = AtomicI32::new(EXIT_OK);
 
 fn dir() -> &'static Path {
@@ -62,6 +64,9 @@ fn journal_path() -> PathBuf {
 }
 fn inbox_path() -> PathBuf {
     dir().join("product.json")
+}
+fn running_path() -> PathBuf {
+    dir().join("run.json")
 }
 
 // ---------- logging: JSON lines, ids/codes/timings only ----------
@@ -84,7 +89,7 @@ fn emit(level: &str, msg: &str, fields: Value) {
         && let Ok(mut g) = m.lock()
         && let Some(f) = g.as_mut()
     {
-        let _ = writeln!(f, "{line}");
+        f.write_line(&line);
     }
 }
 fn logging() -> bool {
@@ -1311,7 +1316,11 @@ async fn cmd_run(args: &[String]) {
         inbox: inbox.clone(),
     };
     tokio::spawn(files::run(sides, journal.clone(), status.subscribe()));
+    let online = watch::Sender::new(false);
+    let (states, onlines) = (status.subscribe(), online.subscribe());
+    tokio::spawn(async move { running::keep(&running_path(), states, onlines).await });
     let wire = product::Wire {
+        online,
         asked,
         connection,
         links,
@@ -1839,6 +1848,21 @@ async fn cmd_logout(args: &[String]) {
     info("local session deleted", json!({}));
 }
 
+/// `status` while another process holds the lock: the session is that one's to open.
+fn status_of_the_holder() {
+    if let Some(r) = read_stop() {
+        warn("stop marker present", json!({"reason": r}));
+    }
+    let Some(mut state) = running::read(&running_path()) else {
+        return info("another grimstroke command is at work", json!({}));
+    };
+    state["running"] = json!(true);
+    state["paired"] = json!(inbox_path().exists());
+    // Null when the journal cannot say.
+    state["to_hand_over"] = json!(Journal::waiting_in(&journal_path()).ok());
+    info("status", state);
+}
+
 async fn cmd_status() {
     if let Some(r) = read_stop() {
         warn("stop marker present", json!({"reason": r}));
@@ -1856,7 +1880,7 @@ async fn cmd_status() {
     if !db_path().exists() {
         return info(
             "status",
-            json!({"linked": false, "to_hand_over": waiting, "paired": paired}),
+            json!({"running": false, "linked": false, "to_hand_over": waiting, "paired": paired}),
         );
     }
     // Opens the store only; no connection.
@@ -1866,7 +1890,7 @@ async fn cmd_status() {
     let pn = client.pn();
     info(
         "status",
-        json!({"linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired}),
+        json!({"running": false, "linked": pn.is_some(), "self": pn.as_ref().map(|j| mask_phone(&j.user)), "device": pn.as_ref().map(|j| j.device), "has_lid": client.lid().is_some(), "receive": receive, "to_hand_over": waiting, "paired": paired}),
     );
     drop(bot);
 }
@@ -1933,7 +1957,8 @@ fn usage() {
   grimstroke run                            stay connected to WhatsApp and the product
   grimstroke start                          run in the background, without a window
   grimstroke autostart on|off               start at each sign-in (Windows only)
-  grimstroke status                         local session info (no network)
+  grimstroke status                         the session, and what a background run is
+                                            doing (no network)
   grimstroke logout [--local-only]          unlink from the phone, delete session
   grimstroke wamid <wamid.…>                decode a Cloud API wamid (no network)
 
@@ -1941,6 +1966,20 @@ Global: --dir <path> (state dir, default .), --force (ignore stop.json; don't)
 Exit codes: 0 ok, 1 error, 2 usage, 3 passkey required, 4 STOP (enforcement)"
     );
 }
+/// Takes the lock, waiting for as long as `patience` while another process has it.
+fn try_lock_for(lock: &File, patience: Duration) -> bool {
+    let until = Instant::now() + patience;
+    loop {
+        if lock.try_lock().is_ok() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn usage_exit() -> ! {
     usage();
     std::process::exit(EXIT_USAGE)
@@ -1970,11 +2009,7 @@ fn main() {
     // and other programs may not take.
     let d = std::path::absolute(&d).unwrap_or(d);
     DIR.set(d).ok();
-    let mut oo = OpenOptions::new();
-    oo.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut oo, 0o600);
-    let lf = oo.open(dir().join("agent.log")).ok();
+    let lf = logfile::LogFile::open(dir().join("agent.log")).ok();
     LOGFILE.set(Mutex::new(lf)).ok();
     log::set_logger(&LibLogger).ok();
     log::set_max_level(log::LevelFilter::Warn);
@@ -2020,11 +2055,20 @@ fn main() {
         .write(true)
         .open(dir().join("agent.lock"))
         .unwrap_or_else(|e| fatal("open lock", json!({"err": e.to_string()})));
-    if lock.try_lock().is_err() {
+    // `status` holds it for a moment too, and nobody would hear a background `run` give up.
+    let patience = Duration::from_secs(if cmd == "run" { 2 } else { 0 });
+    if !try_lock_for(&lock, patience) {
+        if cmd == "status" {
+            return status_of_the_holder();
+        }
         fatal(
             "another grimstroke process holds the session (one client per session)",
             json!({}),
         );
+    }
+    let _ = std::fs::remove_file(running_path());
+    if let Some(log) = LOGFILE.get().unwrap().lock().unwrap().as_mut() {
+        log.keep_small();
     }
     // Under the lock: who held it can just have recorded a stop.
     // `run` reads the marker itself: it tells the product, and does not connect.
@@ -2064,7 +2108,7 @@ fn main() {
             _ => unreachable!(),
         }
     });
-    drop(lock);
+    // The lock goes with the process: until then its tasks can still write.
     std::process::exit(EXIT.load(Ordering::SeqCst));
 }
 

@@ -209,6 +209,8 @@ fn bearer(token: &str) -> Option<HeaderValue> {
 
 /// Between the connection and what acts on the product's frames.
 pub struct Wire {
+    /// Whether the product is connected.
+    pub online: watch::Sender<bool>,
     /// `send` and `read` frames, as they come.
     /// Each has the number of the connection it came on.
     pub asked: mpsc::UnboundedSender<(u64, Value)>,
@@ -240,7 +242,9 @@ pub async fn serve(
         // Whether the product said anything: a connection it only opens and closes
         // does not count as one that works.
         let mut heard = false;
-        match session(inbox, &mut status, &journal, &mut wire, &mut heard).await {
+        let end = session(inbox, &mut status, &journal, &mut wire, &mut heard).await;
+        wire.online.send_replace(false);
+        match end {
             End::Revoked => return error("the product revoked this pairing", json!({})),
             End::Lost(why) => warn("product connection lost", json!({"why": why})),
         }
@@ -265,6 +269,7 @@ async fn session(
         Err(_) => return End::Lost("timeout".into()),
     };
     info("product connected", json!({}));
+    wire.online.send_replace(true);
     let connection = wire.connection.fetch_add(1, Ordering::SeqCst) + 1;
     let added: Arc<Notify> = journal.lock().unwrap().added.clone();
     let mut ping = tokio::time::interval_at(Instant::now() + PING, PING);
@@ -503,6 +508,7 @@ mod tests {
         let (answer, answers) = mpsc::unbounded_channel();
         let connection = Arc::default();
         let wire = Wire {
+            online: watch::Sender::new(false),
             asked,
             connection,
             links: mpsc::unbounded_channel().0,
@@ -773,11 +779,14 @@ mod tests {
     async fn a_silent_product_is_pinged_then_left() {
         let (product, inbox) = Product::new().await;
         let (_status, statuses) = watch::channel(Status::default());
+        let wire = wire().0;
+        let mut online = wire.online.subscribe();
         let test = async {
             // Before the connection: its silence is counted from there.
             let started = Instant::now();
             let mut socket = product.accept().await;
             assert_eq!(frame(&mut socket).await["type"], "status");
+            assert!(*online.borrow());
             tokio::time::pause();
             let mut pings = 0;
             while let Some(Ok(message)) = socket.next().await {
@@ -785,9 +794,10 @@ mod tests {
             }
             assert!(pings >= 2, "{pings}");
             assert!(started.elapsed() >= SILENCE);
+            online.wait_for(|online| !online).await.unwrap();
         };
         tokio::select! {
-            _ = serve(&inbox, statuses, journal(), wire().0) => panic!("the pairing was not revoked"),
+            _ = serve(&inbox, statuses, journal(), wire) => panic!("the pairing was not revoked"),
             _ = test => {}
         }
     }

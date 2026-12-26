@@ -69,11 +69,14 @@ exit 0; a garbage wamid exits 1.
 
 ### Local state
 
-Paths: `src/main.rs` (`cmd_status`, the stop marker, the lock).
+Paths: `src/main.rs` (`cmd_status`, the stop marker, the lock), `src/running.rs`,
+`src/logfile.rs`.
 
 `status` on an empty directory logs `"linked":false`, exit 0, no network. With a
 `stop.json` present, `send` refuses before connecting, exit 1. A second run on
-the same directory while one holds the lock refuses.
+the same directory while one holds the lock refuses, `status` apart: it tells what that
+`run` is doing, with `"running":true`, and never what a killed one was. While another
+command holds the lock it says only that.
 
 ### Receive mode
 
@@ -133,7 +136,7 @@ The tests start the real binary in a directory that is paired and not linked, an
 On Windows they also set, read and delete a sign-in value of their own, and look that
 the program needs no Visual C++ runtime.
 By hand on Windows: after `autostart on`, sign out and in; Task Manager shows
-grimstroke, no window stays open, and `status` says another process holds the session.
+grimstroke, no window stays open, and `status` says `"running":true`.
 
 ### Link, send and stop
 

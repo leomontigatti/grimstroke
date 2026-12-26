@@ -2,6 +2,8 @@
 # grimstroke's local state: a real session, its logs and markers. Never commit them.
 session.sqlite*
 agent.log
+agent.1.log
+run.json*
 agent.lock
 stop.json
 stop.spare
