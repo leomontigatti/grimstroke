@@ -40,7 +40,6 @@ $signInLine = "`"$g`" --dir `"$d`" start"
 $record = "$env:LOCALAPPDATA\grimstroke-test.json"
 # Below the ports Windows hands out, so it is still free after a restart.
 $standInUrl = 'http://localhost:18437'
-$standIn = $null
 $failed = 0
 
 # ---------- the stand-in for the product (docs/contract.md) ----------
@@ -92,29 +91,25 @@ if ($StandInToken) {
     }
 }
 
+function Test-Port { try { (New-Object Net.Sockets.TcpClient 'localhost', 18437).Close(); $true } catch { $false } }
+
 function Start-StandIn($token) {
-    $script:standIn = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @(
+    if (Test-Port) { throw 'another program is on port 18437, where the stand-in product goes' }
+    $script:standInRuns = $token
+    $process = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-StandInToken', $token)
     Wait-Until 'the stand-in product to answer' 30 {
-        if ($standIn.HasExited) { throw 'the stand-in product could not start; is port 18437 taken?' }
-        try { (New-Object Net.Sockets.TcpClient 'localhost', 18437).Close(); $true } catch { $false }
+        if ($process.HasExited) { throw 'the stand-in product could not start' }
+        Test-Port
     }
 }
 
-function Stop-StandIn {
-    if ($standIn -and -not $standIn.HasExited) { $standIn.Kill(); $standIn.WaitForExit() }
-    $script:standIn = $null
-}
-
-# The `run` that stays behind would hold this script's own output open, and whoever
-# captures it, as a coding agent does, would wait until grimstroke ends.
-function Protect-Output {
-    $k = Add-Type -PassThru -Name Handles -Namespace Win -MemberDefinition @'
-[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int which);
-[DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
-'@
-    # Input, output and error: HANDLE_FLAG_INHERIT off.
-    foreach ($which in -10, -11, -12) { $null = $k::SetHandleInformation($k::GetStdHandle($which), 1, 0) }
+# By its token, so -Remove also ends one that a closed window left behind.
+function Stop-StandIn($token) {
+    if (-not $token) { return }
+    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" |
+        Where-Object CommandLine -Like "*-StandInToken $token*" |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force; Wait-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
 }
 
 # ---------- what it says ----------
@@ -178,6 +173,7 @@ function Invoke-Grimstroke {
 function Wait-Connected($seconds = 90) {
     Wait-Until 'status to say running and product_connected' $seconds {
         $now = Invoke-Grimstroke status
+        if ($now.whatsapp -and $now.whatsapp -ne 'unlinked') { throw 'the product asked to link a number, which this test is without. End it there.' }
         $now.running -and $now.product_connected
     }
 }
@@ -209,7 +205,16 @@ function Assert-NoNumber {
     }
 }
 
-function Start-Grimstroke { Assert-NoNumber; Invoke-Grimstroke start }
+# Through the Windows shell, as at sign-in. Started by `&`, the `run` left behind inherits
+# PowerShell's own copy of this script's output, and whoever captures that, as a coding
+# agent does, waits until grimstroke ends.
+function Invoke-Line($line) {
+    Assert-NoNumber
+    $code = (New-Object -ComObject WScript.Shell).Run($line, 1, $true)
+    if ($code -ne 0) { throw "it ended with $code`: $line" }
+}
+
+function Start-Grimstroke { Invoke-Line "`"$g`" --dir `"$d`" start" }
 
 # The README's way, which ends every grimstroke on the computer.
 function Stop-Grimstroke {
@@ -218,13 +223,6 @@ function Stop-Grimstroke {
     taskkill /IM grimstroke.exe /F | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "taskkill ended with $LASTEXITCODE" }
     Wait-Until 'grimstroke to end' 10 { -not (Get-Process grimstroke -ErrorAction SilentlyContinue) }
-}
-
-# As Windows does at sign-in: this very line, with a console of its own.
-function Invoke-SignInLine {
-    Assert-NoNumber
-    $code = (New-Object -ComObject WScript.Shell).Run((Get-SignInValue), 1, $true)
-    if ($code -ne 0) { throw "the sign-in line ended with $code" }
 }
 
 function Assert-NoWindow {
@@ -241,6 +239,24 @@ function Assert-NoWindow {
         if (-not $k::AttachConsole($id)) { 'unknown' } else { $k::GetConsoleWindow().ToInt64() }
     } | Receive-Job -Wait -AutoRemoveJob
     if ("$window" -ne '0') { throw "its console has a window ($window)" }
+}
+
+# `status` tells only of the one that holds the lock, so this reads the log.
+function Assert-OnlyOne {
+    function Get-Logged($what) { @(Select-String "$d\agent.log" -SimpleMatch $what).Count }
+    $first = (Get-Run).ProcessId
+    $connected = Get-Logged '"product connected"'
+    Assert-NoNumber
+    $second = Start-Process $g "--dir `"$d`" run" -WindowStyle Hidden -PassThru
+    if (-not $second.WaitForExit(15000)) { $second.Kill(); throw 'the second run was not refused' }
+    Start-Grimstroke
+    Wait-Until 'agent.log to tell of two refused' 15 {
+        (Get-Logged 'another grimstroke process holds the session') -eq 2
+    }
+    if ((Get-Logged '"product connected"') -ne $connected) { throw 'one of them connected' }
+    Wait-Until 'the second start to end' 5 { @(Get-Ours).Count -eq 1 }
+    if ((Get-Run).ProcessId -ne $first) { throw 'the first one is gone' }
+    Wait-Connected 5
 }
 
 # ---------- what this script created ----------
@@ -265,7 +281,7 @@ function Get-Record {
         }
     }
     $value = Get-SignInValue
-    if ($value -and $value -ne $signInLine) { throw 'the sign-in value is not the one of this test. Nothing was changed.' }
+    if ($null -ne $value -and $value -ne $signInLine) { throw 'the sign-in value is not the one of this test. Nothing was changed.' }
     Assert-NoNumber
     $null = Get-Ours
     $saved
@@ -273,10 +289,9 @@ function Get-Record {
 
 function Assert-NothingThere {
     $there = @(@($programs, $d) | Where-Object { Test-Path $_ })
-    if (Get-SignInValue) { $there += 'the sign-in value "grimstroke"' }
+    if ($null -ne (Get-SignInValue)) { $there += 'the sign-in value "grimstroke"' }
     if (Get-Process grimstroke -ErrorAction SilentlyContinue) { $there += 'a running grimstroke' }
-    if (Test-Path $record) { throw 'an earlier test is still here: run this with -Remove first. Nothing was changed.' }
-    if ($there) { throw "grimstroke is already on this computer: $($there -join ', '). Nothing was changed." }
+    if ($there) { throw "grimstroke is on this computer: $($there -join ', ')" }
 }
 
 # ---------- the parts ----------
@@ -307,12 +322,14 @@ function Show-Rest([bool]$real) {
     else { Say '  5. Cutting the network shows nothing with the stand-in: it needs -Address and -Code.' }
     Say '  6. Take it all away:'
     Say "       $again -Remove"
-    if ($real) { Say '     and remove this computer in the product. Never link a number during this test.' }
+    if ($real) { Say '     and remove this computer in the product.' }
 }
 
 function Test-Install {
     if ([bool]$Address -ne [bool]$Code) { throw '-Address and -Code go together.' }
-    Assert-NothingThere
+    if (Test-Path $record) { throw 'an earlier test is still here: run this with -Remove first. Nothing was changed.' }
+    try { Assert-NothingThere } catch { throw "$($_.Exception.Message). Nothing was changed." }
+    if ($Address) { Say 'Never link a number from the product during this test.'; Say '' }
     $from = (Resolve-Path $Download).ProviderPath
     $token = [guid]::NewGuid().ToString('N')
 
@@ -332,12 +349,12 @@ function Test-Install {
     }
     finally { Pop-Location }
 
-    Step 'the two folders, which other users cannot read' -Needed {
+    Step 'the two folders, with no access for Everyone or Users' -Needed {
         mkdir "$env:LOCALAPPDATA\Programs\grimstroke", "$env:LOCALAPPDATA\grimstroke" | Out-Null
         Save-Record @{ programs = Get-Created $programs; data = Get-Created $d; token = $token; real = [bool]$Address; run = '' }
         # Everyone, Authenticated Users, Users.
         $others = (Get-Acl $d).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
-            Where-Object { $_.IdentityReference.Value -in 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545' }
+            Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -in 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545' }
         if ($others) { throw 'other users have access' }
     }
     $saved = Get-Record
@@ -357,24 +374,12 @@ function Test-Install {
         $null = Invoke-Grimstroke autostart on
         if ((Get-SignInValue) -ne $signInLine) { throw "it is: $(Get-SignInValue)" }
     }
-    Step 'start leaves it running and connected' -Needed { $null = Start-Grimstroke; Wait-Connected }
+    Step 'start leaves it running and connected' -Needed { Start-Grimstroke; Wait-Connected }
     Step 'it has no window' { Assert-NoWindow }
-    Step 'a second run is refused, and a second start gives up' {
-        $first = (Get-Run).ProcessId
-        Assert-NoNumber
-        $run = Start-Process $g "--dir `"$d`" run" -WindowStyle Hidden -PassThru
-        # Without it the exit code is lost.
-        $null = $run.Handle
-        if (-not $run.WaitForExit(15000)) { $run.Kill(); throw 'the second run was not refused' }
-        if ($run.ExitCode -ne 1) { throw "the second run ended with $($run.ExitCode)" }
-        $second = (Start-Grimstroke).pid
-        Wait-Until 'the second start to give up' 15 { -not (Get-Process -Id $second -ErrorAction SilentlyContinue) }
-        if ((Get-Run).ProcessId -ne $first) { throw 'the first one is gone' }
-        Wait-Connected 5
-    }
+    Step 'a second run and a second start are refused, and do not connect' { Assert-OnlyOne }
     if (-not $Address) {
         Step 'it reconnects after the product goes away and comes back' {
-            Stop-StandIn
+            Stop-StandIn $token
             Wait-Until 'status to say the product is gone' 30 { -not (Invoke-Grimstroke status).product_connected }
             Start-StandIn $token
             Wait-Connected
@@ -383,14 +388,14 @@ function Test-Install {
     Step 'killed, the sign-in line brings it back, connected and with no window' {
         Stop-Grimstroke
         if ((Invoke-Grimstroke status).running) { throw 'status says it still runs' }
-        Invoke-SignInLine
+        Invoke-Line (Get-SignInValue)
         Wait-Connected
         Assert-NoWindow
     }
     Step 'the update: end it, copy the program over, start it, still paired' {
         Stop-Grimstroke
         Copy-Item "$from\grimstroke.exe" $programs
-        $null = Start-Grimstroke
+        Start-Grimstroke
         Wait-Connected
     }
     Save-Run $saved
@@ -409,31 +414,31 @@ function Test-Later([bool]$newProcess) {
         if ($same -eq $newProcess) { throw $(if ($same) { 'it is the same process: nobody signed out' } else { 'it is another one' }) }
     }
     Step 'it has no window' { Assert-NoWindow }
-    Save-Run $saved
+    # Not after a failed -StillRunning: running it again would then pass.
+    if ($newProcess) { Save-Run $saved }
 }
 
 function Test-Removal {
-    $null = Get-Record
-    # A test that stopped half-way may have no program to ask.
-    if (Test-Path $g) {
-        Step 'autostart off removes the sign-in value' -Needed {
-            $null = Invoke-Grimstroke autostart off
-            if (Get-SignInValue) { throw 'it is still there' }
-        }
+    $saved = Get-Record
+    Stop-StandIn $saved.token
+    Step 'autostart off removes the sign-in value' {
+        $null = Invoke-Grimstroke autostart off
+        if ($null -ne (Get-SignInValue)) { throw 'it is still there' }
     }
+    # Windows can have blocked or deleted the program: what it left still goes.
+    if ($null -ne (Get-SignInValue)) { Remove-ItemProperty $runKey grimstroke }
     Step 'it ends, and both folders can be deleted' -Needed {
         Stop-Grimstroke
         @($programs, $d) | Where-Object { Test-Path $_ } | Remove-Item -Recurse -Force
     }
     Step 'nothing is left behind' {
-        Remove-Item $record
         Assert-NothingThere
+        Remove-Item $record
     }
 }
 
 try {
     Show-Computer
-    Protect-Output
     switch ($PSCmdlet.ParameterSetName) {
         'Guide' { Show-Guide }
         'Test' { Test-Install }
@@ -446,6 +451,6 @@ catch {
     $failed++
     Say "STOP  $($_.Exception.Message)"
 }
-finally { Stop-StandIn }
+finally { Stop-StandIn $standInRuns }
 if ($PSCmdlet.ParameterSetName -ne 'Guide') { Say ''; Say $(if ($failed) { 'RESULT: failed' } else { 'RESULT: passed' }) }
 exit [int]($failed -gt 0)
