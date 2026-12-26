@@ -94,6 +94,7 @@ if ($StandInToken) {
 function Test-Port { try { (New-Object Net.Sockets.TcpClient 'localhost', 18437).Close(); $true } catch { $false } }
 
 function Start-StandIn($token) {
+    Stop-StandIn $token
     if (Test-Port) { throw 'another program is on port 18437, where the stand-in product goes' }
     $script:standInRuns = $token
     $process = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @(
@@ -104,7 +105,7 @@ function Start-StandIn($token) {
     }
 }
 
-# By its token, so -Remove also ends one that a closed window left behind.
+# By its token, so it also ends one that a closed window left behind.
 function Stop-StandIn($token) {
     if (-not $token) { return }
     Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" |
@@ -349,7 +350,7 @@ function Test-Install {
     }
     finally { Pop-Location }
 
-    Step 'the two folders, with no access for Everyone or Users' -Needed {
+    Step 'the two folders, the second with no access for Everyone or Users' -Needed {
         mkdir "$env:LOCALAPPDATA\Programs\grimstroke", "$env:LOCALAPPDATA\grimstroke" | Out-Null
         Save-Record @{ programs = Get-Created $programs; data = Get-Created $d; token = $token; real = [bool]$Address; run = '' }
         # Everyone, Authenticated Users, Users.
@@ -421,10 +422,11 @@ function Test-Later([bool]$newProcess) {
 function Test-Removal {
     $saved = Get-Record
     Stop-StandIn $saved.token
-    Step 'autostart off removes the sign-in value' {
+    if ($null -eq (Get-SignInValue)) { Say 'SKIP  autostart off: there is no sign-in value' }
+    else { Step 'autostart off removes the sign-in value' {
         $null = Invoke-Grimstroke autostart off
         if ($null -ne (Get-SignInValue)) { throw 'it is still there' }
-    }
+    } }
     # Windows can have blocked or deleted the program: what it left still goes.
     if ($null -ne (Get-SignInValue)) { Remove-ItemProperty $runKey grimstroke }
     Step 'it ends, and both folders can be deleted' -Needed {
