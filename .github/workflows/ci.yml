@@ -4,7 +4,9 @@
 #   - checks      : secrets scan, then fmt, clippy and the tests on Linux.
 #   - test        : build and tests on Windows, where whatsapp-rust is
 #                   unqualified (ADR-0001). grimstroke does not run on macOS,
-#                   so there is no macOS leg.
+#                   so there is no macOS leg. Then scripts/windows-test.ps1
+#                   installs, drives and removes the program there, with a
+#                   stand-in product and no WhatsApp.
 #   - actions-gate: zizmor and actionlint over the workflows, and zizmor over
 #                   .github/dependabot.yml.
 #
@@ -84,6 +86,47 @@ jobs:
           fetch-depth: 1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
+      # Windows PowerShell 5.1, the one every Windows 11 has. The debug program that
+      # `cargo test` built; the Release workflow is what starts the one that ships.
+      - name: the hand install, driven by scripts/windows-test.ps1
+        shell: powershell
+        run: |
+          function Test-Script([int]$expected, [string[]]$with) {
+            Write-Host "`n=== windows-test.ps1 $with"
+            powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-test.ps1 @with
+            if ($LASTEXITCODE -ne $expected) { throw "it ended with $LASTEXITCODE, not $expected" }
+          }
+          $download = "$env:RUNNER_TEMP\download"
+          $data = "$env:LOCALAPPDATA\grimstroke"
+          mkdir $download | Out-Null
+          Copy-Item target\debug\grimstroke.exe $download
+          $exe = "$download\grimstroke.exe"
+          # As a browser marks what it downloads.
+          Set-Content $exe -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3"
+
+          Write-Host 'It has to refuse a grimstroke that was there before, and leave it alone.'
+          mkdir $data | Out-Null
+          Test-Script 1 -Download, $download
+          Test-Script 1 -Remove
+          if (-not (Test-Path $data)) { throw 'it deleted a folder it did not make' }
+          Remove-Item $data
+
+          Write-Host 'It has to fail on a wrong checksum, and install nothing.'
+          "$('0' * 64) *grimstroke.exe" | Set-Content "$exe.sha256"
+          Test-Script 1 -Download, $download
+          if (Test-Path $data) { throw 'it installed a file with a wrong checksum' }
+
+          "$((Get-FileHash $exe).Hash.ToLower()) *grimstroke.exe" | Set-Content "$exe.sha256"
+          Test-Script 0 -Download, $download
+          Test-Script 0 -StillRunning
+          Write-Host 'Nobody signed out, so this one has to fail.'
+          Test-Script 1 -AfterSignIn
+          Write-Host 'What signing out and in does: it ends, and Windows runs the sign-in line.'
+          taskkill /IM grimstroke.exe /F
+          $line = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).grimstroke
+          $null = (New-Object -ComObject WScript.Shell).Run($line, 1, $true)
+          Test-Script 0 -AfterSignIn
+          Test-Script 0 -Remove
 
   actions-gate:
     name: actions-gate
