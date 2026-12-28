@@ -52,6 +52,7 @@ whatsapp-rust is unqualified there
 | `.githooks/pre-commit`             | On commit: gitleaks over the staged diff (warns when missing; CI blocks), then `cargo fmt --check` and `cargo clippy` over the whole crate.            |
 | CI `checks`                        | gitleaks over the PR's commits, fmt, clippy and tests on Linux.                                                                                        |
 | CI `test`                          | Build and tests on Windows. grimstroke does not run on macOS, so CI has no macOS leg.                                                                  |
+| `scripts/windows-test.ps1`         | The README's hand install, update and removal, in the `test` job and on a laptop ([verification.md](verification.md#on-a-windows-computer)).           |
 | CI `actions-gate`                  | zizmor and actionlint over the workflows.                                                                                                             |
 | Release `build`                    | The Windows program that ships: it builds, starts and carries its own C runtime. On a tag `v<version>`, `publish` attests it and makes the GitHub release.           |
 | `pr-title`, `review-record`        | The PR title and the PR body's `## Review` record ([review.md](review.md)).                                                                           |

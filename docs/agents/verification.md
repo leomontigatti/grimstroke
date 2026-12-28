@@ -138,6 +138,18 @@ the program needs no Visual C++ runtime.
 By hand on Windows: after `autostart on`, sign out and in; Task Manager shows
 grimstroke, no window stays open, and `status` says `"running":true`.
 
+### On a Windows computer
+
+Paths: `scripts/windows-test.ps1`, README.md § Install on Windows, by hand.
+
+The script does the README's steps with no number and says `PASS` or `FAIL` for each.
+CI runs it on every PR. On a laptop, as an ordinary user, copy it there and run
+`powershell -ExecutionPolicy Bypass -File windows-test.ps1`: it changes nothing, and says what
+to do by hand and which command comes next, up to `-Remove`. It plays the product itself, or
+pairs with a real one given `-Address` and `-Code`; then never link a number from that product
+during the test. It refuses a computer that already has a grimstroke. A step changed in the
+README changes in the script too.
+
 ### Link, send and stop
 
 Paths: `src/main.rs` (`cmd_link`, `cmd_send`, `handle_event`), `src/logic.rs`
