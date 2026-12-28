@@ -45,8 +45,8 @@ fn run_waits_for_who_holds_the_lock_for_a_moment() {
 #[test]
 fn start_leaves_run_in_the_background() {
     leaves_run_in_the_background("start", |dir| {
-        // Closing backslashes, which on Windows could escape the quote after them.
-        let state = format!("state{0}{0}", std::path::MAIN_SEPARATOR);
+        // A closing backslash, which on Windows could escape the quote after it.
+        let state = format!("state{}", std::path::MAIN_SEPARATOR);
         let mut start = Command::new(env!("CARGO_BIN_EXE_grimstroke"));
         start.current_dir(dir).args(["--dir", &state, "start"]);
         start

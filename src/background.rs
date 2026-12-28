@@ -159,13 +159,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_line_quotes_spaces_and_doubles_a_closing_backslash() {
+    fn the_line_quotes_spaces_and_doubles_closing_backslashes() {
         let line = |exe: &str, dir: &str| command_line(exe.as_ref(), dir.as_ref(), "start");
         assert_eq!(
             line(r"C:\My Apps\grimstroke.exe", r"C:\My State"),
             r#""C:\My Apps\grimstroke.exe" --dir "C:\My State" start"#
         );
         assert_eq!(line("g.exe", r"D:\"), r#""g.exe" --dir "D:\\" start"#);
+        assert_eq!(line("g.exe", r"D:\\"), r#""g.exe" --dir "D:\\\\" start"#);
     }
 
     #[cfg(windows)]
