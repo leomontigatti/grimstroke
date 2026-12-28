@@ -4,6 +4,7 @@
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::time::Duration;
@@ -68,8 +69,15 @@ impl Scratch {
 
     /// A run that holds the lock until its input closes.
     fn hold(&self) -> Child {
-        let mut holder = self.locked(10, &["sh", "-c", "echo holding; cat"]);
-        let mut holder = holder.stdin(Stdio::piped()).spawn().unwrap();
+        self.hold_with("echo holding; cat")
+    }
+
+    /// A run of a shell command that says `holding` once it is ready, in a process group of
+    /// its own.
+    fn hold_with(&self, command: &str) -> Child {
+        let mut holder = self.locked(10, &["sh", "-c", command]);
+        holder.stdin(Stdio::piped()).process_group(0);
+        let mut holder = holder.spawn().unwrap();
         let mut said = String::new();
         let mut stdout = BufReader::new(holder.stdout.take().unwrap());
         stdout.read_line(&mut said).unwrap();
@@ -150,6 +158,54 @@ fn what_an_ended_run_left_behind_waits_like_any_other() {
     let leftover = outcome(leftover.env("STACK_LOCK_HELD", ended.trim()));
     end(holder);
     assert_eq!(leftover, (Some(75), String::new()));
+}
+
+/// Sends TERM to a run whose command ends at once and leaves a child cleaning up, which a
+/// second TERM cuts short. `target` gives what `kill` signals from the script's process id.
+/// Gives what the next run in the queue then reads, and the exit code of the first.
+fn terminated(name: &str, target: impl Fn(u32) -> String) -> ((Option<i32>, String), Option<i32>) {
+    let scratch = Scratch::new(name);
+    let log = scratch.0.join("log");
+    std::fs::write(&log, "").unwrap();
+    let cleanup = "trap - TERM; sleep 1; echo cleaned >>\"$LOG\"; exit";
+    // Its wait has an end: a stopped suite cannot clean it up.
+    let wait = "for _ in $(seq 300); do sleep 0.1; done";
+    let child = format!("trap '{cleanup}' TERM; echo holding; {wait}");
+    let command = format!("LOG='{}'; ({child}) & wait", log.display());
+    let mut first = scratch.hold_with(&command);
+    let mut second = scratch.locked(10, &["cat", log.to_str().unwrap()]);
+    let mut second = second.spawn().unwrap();
+    let (said, _stderr) = first_line(&mut second);
+
+    let mut kill = Command::new("kill");
+    kill.args(["-s", "TERM", "--", &target(first.id())]);
+    assert!(kill.status().unwrap().success());
+    let second = stdout_at_end(second);
+    let first = first.wait().unwrap().code();
+    assert!(said.contains("waiting up to"), "{said}");
+    (second, first)
+}
+
+#[test]
+fn a_term_to_the_script_alone_ends_what_the_command_started_before_the_lock_is_freed() {
+    let ended = terminated("term alone", |script| script.to_string());
+    assert_eq!(ended, ((Some(0), "cleaned\n".into()), Some(143)));
+}
+
+#[test]
+fn a_term_to_the_group_reaches_what_the_command_started_once_and_the_lock_waits_for_it() {
+    let ended = terminated("term group", |script| format!("-{script}"));
+    assert_eq!(ended, ((Some(0), "cleaned\n".into()), Some(143)));
+}
+
+#[test]
+fn a_run_with_no_memory_reading_says_so_and_starts() {
+    let scratch = Scratch::new("no reading");
+    std::fs::write(scratch.0.join("meminfo"), "MemTotal: 16000000 kB\n").unwrap();
+    let mut run = scratch.locked(1, &["echo", "built"]).spawn().unwrap();
+    let (said, _stderr) = first_line(&mut run);
+    assert!(said.contains("without the memory check"), "{said}");
+    assert_eq!(stdout_at_end(run), (Some(0), "built\n".into()));
 }
 
 #[test]
