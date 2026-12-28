@@ -16,6 +16,9 @@
 #   `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`.
 # - No `cargo` on PATH: the check-tool-path hook already warned.
 #
+# It runs under the laptop's lock (scripts/test-lock.sh), whose 15-minute limit is why
+# both harnesses give this hook 20 minutes.
+#
 # On failure it exits 2 with the output on stderr, which both harnesses feed
 # back to the agent. Every other failure is fail-open on purpose: a broken
 # project dir must not wedge the session, which is also why `set -e` is absent.
@@ -37,7 +40,11 @@ if ! grep -Eq '\.rs$|(^|/| )(Cargo\.(toml|lock)|rust-toolchain\.toml)$' <<<"$cha
   exit 0
 fi
 
-if output="$(cargo clippy --all-targets --locked --quiet --color never -- -D warnings 2>&1)"; then
+if output="$(sh scripts/test-lock.sh cargo clippy --all-targets --locked --quiet --color never -- -D warnings 2>&1)"; then
+  exit 0
+# cargo fails with 101. Anything else means clippy gave no verdict: 75 is the lock giving up.
+elif [ $? -ne 101 ]; then
+  jq -n --arg said "$output" '{systemMessage: ("The Stop hook has no clippy verdict. " + $said)}'
   exit 0
 fi
 
