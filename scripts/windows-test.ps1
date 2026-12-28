@@ -206,16 +206,20 @@ function Assert-NoNumber {
     }
 }
 
-# Through the Windows shell, as at sign-in. Started by `&`, the `run` left behind inherits
-# PowerShell's own copy of this script's output, and whoever captures that, as a coding
-# agent does, waits until grimstroke ends.
+# Through the Windows shell, as at sign-in.
 function Invoke-Line($line) {
     Assert-NoNumber
     $code = (New-Object -ComObject WScript.Shell).Run($line, 1, $true)
     if ($code -ne 0) { throw "it ended with $code`: $line" }
 }
 
-function Start-Grimstroke { Invoke-Line "`"$g`" --dir `"$d`" start" }
+# The README's line, with nothing reading it: whoever captures this script's output, as a
+# coding agent does, must not have to wait until grimstroke ends.
+function Start-Grimstroke {
+    Assert-NoNumber
+    & $g --dir $d start
+    if ($LASTEXITCODE -ne 0) { throw "grimstroke start ended with $LASTEXITCODE" }
+}
 
 # The README's way, which ends every grimstroke on the computer.
 function Stop-Grimstroke {
