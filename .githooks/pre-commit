@@ -15,5 +15,5 @@ fi
 # Only when the commit touches what cargo reads: a docs-only commit skips the build.
 if git diff --cached --name-only | grep -Eq '\.rs$|(^|/)(Cargo\.(toml|lock)|rust-toolchain\.toml)$'; then
   cargo fmt --check
-  cargo clippy --all-targets --locked --quiet -- -D warnings
+  sh scripts/test-lock.sh cargo clippy --all-targets --locked --quiet -- -D warnings
 fi

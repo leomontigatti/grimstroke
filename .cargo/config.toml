@@ -1,3 +1,8 @@
+# A laptop runs several sessions at once, and one compile per core ran it out of memory.
+# CI has a machine of its own: its workflows set CARGO_BUILD_JOBS, which wins over this.
+[build]
+jobs = 2
+
 # Windows does not come with the Visual C++ runtime, and installing it needs an
 # administrator, so the program carries its own.
 [target.'cfg(all(windows, target_env = "msvc"))']
