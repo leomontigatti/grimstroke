@@ -7,15 +7,24 @@ is to catch its own mistakes cheaply.
 
 ```sh
 cargo fmt --check                                     # rustfmt's default style
-cargo clippy --all-targets --locked -- -D warnings    # lint, every warning an error
-cargo test --locked                                   # the unit tests
+sh scripts/test-lock.sh cargo clippy --all-targets --locked -- -D warnings    # lint, every warning an error
+sh scripts/test-lock.sh cargo test --locked           # every test
 python3 -I ~/.agents/workflow/skills/domain-modeling/scripts/anchors.py   # every ADR anchor and glossary term is still in the code
 ```
 
 Run this once, after your edits. Each prints its failures at their file and
 line; never pipe them into `tail` or `head`, which hides the failure.
 
+`scripts/test-lock.sh` queues a whole-crate run behind the other sessions on the
+laptop, this project's or another's, and says so while it waits. Never run clippy
+or the whole suite without it. It can wait 15 minutes, and so can `git commit`,
+whose hook uses it: run both in the background or with a longer time limit. Exit
+75 means the command did not run: nothing passed and nothing failed, so run it
+again later.
+
 ## As you go
+
+These take no lock; `.cargo/config.toml` keeps every local build at two jobs.
 
 ```sh
 cargo test --locked <name>      # the tests whose name holds <name>
@@ -36,7 +45,8 @@ whatsapp-rust is unqualified there
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `cargo fmt`                        | Formatting, rustfmt defaults. The session hook formats each `.rs` file an agent writes.                                                                |
 | `cargo clippy`                     | Lint, with `-D warnings`: clippy's default groups, every warning an error.                                                                             |
-| `cargo test`                       | The unit tests (`#[cfg(test)]` modules). Nothing in them reaches WhatsApp.                                                                             |
+| `cargo test`                       | The unit tests (`#[cfg(test)]` modules) and `tests/`. Nothing in them reaches WhatsApp.                                                                |
+| `scripts/test-lock.sh`             | One heavy run at a time on the laptop, and none while memory is short. In CI it steps aside.                                                          |
 | `anchors.py`                       | ADR `Governs:` lines and glossary terms still name something in the tree.                                                                              |
 | `scripts/check-pr-title.py`        | A PR title is a conventional commit with an English subject ([pull-requests.md](pull-requests.md)).                                                    |
 | `.githooks/pre-commit`             | On commit: gitleaks over the staged diff (warns when missing; CI blocks), then `cargo fmt --check` and `cargo clippy` over the whole crate.            |
@@ -56,7 +66,8 @@ and Codex, wired from `.claude/settings.json` and `.codex/hooks.json`:
   agent writes;
 - `.agents/hooks/stop-clippy.sh` blocks the end of a turn while
   `cargo clippy --all-targets --locked -- -D warnings` fails, when a `.rs`,
-  `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml` changed.
+  `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml` changed. When clippy gave
+  no verdict (the lock gave up, exit 75), the turn ends and the user is told.
 
 The Stop hook is a backstop, not a substitute for running § Before committing.
 `SKIP_STOP_CHECKS=1` turns it off for local work, never to get a red branch

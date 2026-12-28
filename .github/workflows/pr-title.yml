@@ -1,8 +1,10 @@
 # PR-title gate: PRs are squash-merged, so the title lands on `main` as the
 # commit subject. It must be a conventional commit with an English subject
 # (scripts/check-pr-title.py). Its own workflow because it needs `edited`:
-# fixing a title re-runs the gate without re-running CI. A body edit (title and
-# base unchanged) runs under another name, so it cannot turn a red title green.
+# fixing a title re-runs the gate without re-running CI. A body edit runs it
+# too: a job skipped under another name leaves the required `pr-title` check
+# missing and blocks the merge, and one skipped as `pr-title` would pass a red
+# title.
 name: PR title
 
 on:
@@ -14,13 +16,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-title-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && github.event.changes.title == null && github.event.changes.base == null && 'skip' || 'check' }}
+  group: pr-title-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   pr-title:
-    name: ${{ github.event.action == 'edited' && github.event.changes.title == null && github.event.changes.base == null && 'pr-title (title unchanged)' || 'pr-title' }}
-    if: github.event.action != 'edited' || github.event.changes.title != null || github.event.changes.base != null
+    name: pr-title
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
