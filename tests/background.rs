@@ -44,7 +44,13 @@ fn run_waits_for_who_holds_the_lock_for_a_moment() {
 
 #[test]
 fn start_leaves_run_in_the_background() {
-    leaves_run_in_the_background("start", |dir| grimstroke(dir, &["start"]));
+    leaves_run_in_the_background("start", |dir| {
+        // Closing backslashes, which on Windows could escape the quote after them.
+        let state = format!("state{0}{0}", std::path::MAIN_SEPARATOR);
+        let mut start = Command::new(env!("CARGO_BIN_EXE_grimstroke"));
+        start.current_dir(dir).args(["--dir", &state, "start"]);
+        start
+    });
 }
 
 /// PowerShell gives `start` a copy of its own output, beside the three standard handles.
@@ -52,10 +58,14 @@ fn start_leaves_run_in_the_background() {
 #[test]
 fn start_from_a_powershell_whose_output_is_read_leaves_run_in_the_background() {
     leaves_run_in_the_background("powershell", |dir| {
-        let line = format!("& '{}' --dir state start", env!("CARGO_BIN_EXE_grimstroke"));
         let mut powershell = Command::new("powershell");
         powershell.current_dir(dir);
-        powershell.args(["-NoProfile", "-Command", &line]);
+        powershell.env("GRIMSTROKE", env!("CARGO_BIN_EXE_grimstroke"));
+        powershell.args([
+            "-NoProfile",
+            "-Command",
+            "& $env:GRIMSTROKE --dir state start",
+        ]);
         powershell
     });
 }
@@ -112,7 +122,7 @@ fn leaves_run_in_the_background(name: &str, start: impl Fn(&Path) -> Command) {
     }
     assert!(after.contains(r#""running":false"#), "{after}");
     assert!(ended, "{log}");
-    assert!(closed.is_ok(), "run holds the output of start");
+    assert!(matches!(closed, Ok(Ok(_))), "run holds the output of start");
 }
 
 #[test]
