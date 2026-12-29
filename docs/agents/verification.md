@@ -76,7 +76,8 @@ Paths: `src/main.rs` (`cmd_status`, the stop marker, the lock), `src/running.rs`
 `stop.json` present, `send` refuses before connecting, exit 1. A second run on
 the same directory while one holds the lock refuses, `status` apart: it tells what that
 `run` is doing, with `"running":true`, and never what a killed one was. While another
-command holds the lock it says only that.
+command holds the lock it says only that. `start` waits up to 2 s for the lock, then says
+it is already running, or that another process holds the session, exit 1.
 
 ### Receive mode
 
@@ -130,13 +131,16 @@ in no log.
 
 ### In the background
 
-Paths: `src/background.rs`, `tests/background.rs`, `src/main.rs` (`main`).
+Paths: `src/background.rs`, `tests/background.rs`, `src/main.rs` (`main`),
+`grimstroke.manifest`, `build.rs`.
 
 The tests start the real binary in a directory that is paired and not linked, and end it.
 On Windows they also set, read and delete a sign-in value of their own, and look that
 the program needs no Visual C++ runtime.
 By hand on Windows: after `autostart on`, sign out and in; Task Manager shows
-grimstroke, no window stays open, and `status` says `"running":true`.
+grimstroke, no window stays open, and `status` says `"running":true`. From Windows 11 24H2
+on no window shows even for a moment: CI can only show that Windows gives the program no
+console.
 
 ### On a Windows computer
 

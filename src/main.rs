@@ -1414,7 +1414,8 @@ async fn cmd_run(args: &[String]) {
     tokio::spawn(files::run(sides, journal.clone(), status.subscribe()));
     let online = watch::Sender::new(false);
     let (states, onlines) = (status.subscribe(), online.subscribe());
-    tokio::spawn(async move { running::keep(&running_path(), states, onlines).await });
+    let state_keeper =
+        tokio::spawn(async move { running::keep(&running_path(), states, onlines).await });
     let wire = product::Wire {
         online,
         asked,
@@ -1441,6 +1442,10 @@ async fn cmd_run(args: &[String]) {
         }
         _ = tokio::signal::ctrl_c() => info("stopping", json!({})),
     }
+    // Disconnecting can take a while, and a `start` in it must not hear of a `run`.
+    state_keeper.abort();
+    let _ = state_keeper.await;
+    let _ = std::fs::remove_file(running_path());
     link::Device::disconnect(&*device).await;
 }
 
@@ -2125,12 +2130,7 @@ fn main() {
             "agent.log cannot be written in the directory of --dir",
             json!({}),
         ),
-        "start" if args.is_empty() => {
-            // `run` takes the lock itself.
-            let pid = background::start(dir())
-                .unwrap_or_else(|e| fatal("start", json!({"err": format!("{:?}", e.kind())})));
-            return info("started; agent.log tells how it goes", json!({"pid": pid}));
-        }
+        "start" if args.is_empty() => {}
         "autostart" => {
             let on = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
                 ["on"] => true,
@@ -2152,10 +2152,20 @@ fn main() {
         .open(dir().join("agent.lock"))
         .unwrap_or_else(|e| fatal("open lock", json!({"err": e.to_string()})));
     // `status` holds it for a moment too, and nobody would hear a background `run` give up.
-    let patience = Duration::from_secs(if cmd == "run" { 2 } else { 0 });
+    let patience = Duration::from_secs(if matches!(cmd.as_str(), "run" | "start") {
+        2
+    } else {
+        0
+    });
     if !try_lock_for(&lock, patience) {
         if cmd == "status" {
             return status_of_the_holder();
+        }
+        if cmd == "start" && running::read(&running_path()).is_some() {
+            fatal(
+                "grimstroke is already running; not started again",
+                json!({}),
+            );
         }
         fatal(
             "another grimstroke process holds the session (one client per session)",
@@ -2163,6 +2173,13 @@ fn main() {
         );
     }
     let _ = std::fs::remove_file(running_path());
+    if cmd == "start" {
+        // `run` takes the lock itself.
+        drop(lock);
+        let pid = background::start(dir())
+            .unwrap_or_else(|e| fatal("start", json!({"err": format!("{:?}", e.kind())})));
+        return info("started; agent.log tells how it goes", json!({"pid": pid}));
+    }
     if let Some(log) = LOGFILE.get().unwrap().lock().unwrap().as_mut() {
         log.keep_small();
     }

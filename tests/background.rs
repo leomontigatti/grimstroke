@@ -70,14 +70,103 @@ fn start_from_a_powershell_whose_output_is_read_leaves_run_in_the_background() {
     });
 }
 
-fn leaves_run_in_the_background(name: &str, start: impl Fn(&Path) -> Command) {
+/// With a product that never answers: `run` goes on waiting for it.
+fn paired(name: &str) -> (PathBuf, std::net::TcpListener) {
     let dir = scratch(name);
     std::fs::create_dir_all(dir.join("state")).unwrap();
-    // A product that never answers: `run` goes on waiting for it.
     let product = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", product.local_addr().unwrap());
     let pairing = format!(r#"{{"url":"{url}","token":"t"}}"#);
     std::fs::write(dir.join("state/product.json"), pairing).unwrap();
+    (dir, product)
+}
+
+/// The process id `start` tells.
+fn pid(said: &str) -> String {
+    let pid = said.split(r#""pid":"#).nth(1).expect(said);
+    pid.chars().take_while(char::is_ascii_digit).collect()
+}
+
+/// What `status` says once it tells of a `run`, or in the end.
+fn status_of_run(dir: &Path) -> String {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let told = status(dir);
+        if told.contains(r#""running":true"#) || Instant::now() >= until {
+            return told;
+        }
+    }
+}
+
+fn kill(pid: &str) -> bool {
+    let end = if cfg!(windows) {
+        Command::new("taskkill").args(["/PID", pid, "/F"]).output()
+    } else {
+        Command::new("kill").arg(pid).output()
+    };
+    end.unwrap().status.success()
+}
+
+#[test]
+fn a_second_start_says_that_it_is_already_running() {
+    let (dir, _product) = paired("second");
+    let first = grimstroke(&dir, &["start"]).output().unwrap();
+    let first = pid(&String::from_utf8(first.stdout).unwrap());
+    let before = status_of_run(&dir);
+    let second = grimstroke(&dir, &["start"]).output().unwrap();
+    let after = status(&dir);
+    let ended = kill(&first);
+    let _ = std::fs::remove_dir_all(dir);
+    let said = String::from_utf8(second.stdout).unwrap();
+    assert!(before.contains(r#""running":true"#), "{before}");
+    assert_eq!(second.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("already running") && !said.contains("pid"),
+        "{said}"
+    );
+    assert!(after.contains(r#""running":true"#) && ended, "{after}");
+}
+
+#[test]
+fn start_waits_for_who_holds_the_lock_for_a_moment() {
+    let (dir, _product) = paired("moment");
+    let lock = std::fs::File::create(dir.join("state/agent.lock")).unwrap();
+    lock.lock().unwrap();
+    // Left by a `run` that was killed.
+    std::fs::write(dir.join("state/run.json"), "{}").unwrap();
+    let start = grimstroke(&dir, &["start"]).stdout(Stdio::piped()).spawn();
+    let mut start = start.unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let waits = start.try_wait().unwrap().is_none();
+    drop(lock);
+    let start = start.wait_with_output().unwrap();
+    let said = String::from_utf8(start.stdout).unwrap();
+    let run = pid(&said);
+    let told = status_of_run(&dir);
+    let ended = kill(&run);
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(waits && start.status.success(), "{said}");
+    assert!(told.contains(r#""running":true"#) && ended, "{told}");
+}
+
+#[test]
+fn start_does_not_take_another_command_for_a_run() {
+    let (dir, _product) = paired("other");
+    let lock = std::fs::File::create(dir.join("state/agent.lock")).unwrap();
+    lock.lock().unwrap();
+    let start = grimstroke(&dir, &["start"]).output().unwrap();
+    drop(lock);
+    let _ = std::fs::remove_dir_all(dir);
+    let said = String::from_utf8(start.stdout).unwrap();
+    assert_eq!(start.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("another grimstroke process") && !said.contains("already running"),
+        "{said}"
+    );
+}
+
+fn leaves_run_in_the_background(name: &str, start: impl Fn(&Path) -> Command) {
+    let (dir, _product) = paired(name);
 
     let mut start = start(&dir);
     let mut start = start.stdout(Stdio::piped()).spawn().unwrap();
@@ -88,23 +177,14 @@ fn leaves_run_in_the_background(name: &str, start: impl Fn(&Path) -> Command) {
     let (tell, closed) = mpsc::channel();
     std::thread::spawn(move || tell.send(output.read_to_end(&mut Vec::new())));
     let closed = closed.recv_timeout(Duration::from_secs(10));
-    let pid = said.split(r#""pid":"#).nth(1).expect(&said);
-    let pid: String = pid.chars().take_while(char::is_ascii_digit).collect();
+    let pid = pid(&said);
 
     // From the start: asking takes the lock for a moment, and `run` has to wait for it.
-    let until = Instant::now() + Duration::from_secs(20);
-    let mut told = String::new();
-    while !told.contains(r#""running":true"#) && Instant::now() < until {
-        told = status(&dir);
-    }
+    let told = status_of_run(&dir);
     let log = std::fs::read_to_string(dir.join("state/agent.log")).unwrap_or_default();
-    let end = if cfg!(windows) {
-        Command::new("taskkill").args(["/PID", &pid, "/F"]).output()
-    } else {
-        Command::new("kill").arg(&pid).output()
-    };
-    let ended = end.unwrap().status.success();
+    let ended = kill(&pid);
     // What `run` left behind says it is there. The lock can outlive it for a moment.
+    let until = Instant::now() + Duration::from_secs(20);
     let mut after = told.clone();
     while after.contains(r#""running":true"#) && Instant::now() < until {
         after = status(&dir);
