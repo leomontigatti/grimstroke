@@ -50,8 +50,9 @@ pub fn send_gap(r: f64) -> Duration {
 }
 
 /// When `run` connects again. It counts the tries, not the drops: the library tells
-/// of no drop when a dial or a login fails. Its own waits, which grow with each try,
-/// come on top.
+/// of no drop when a dial or a login fails. A try that never left the computer is not
+/// counted: `Pace` waits for the internet instead. The library's own waits, which grow
+/// with each try, come on top.
 #[derive(Debug, Default)]
 pub struct Reconnects {
     /// Since a connection last lasted.

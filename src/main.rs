@@ -35,6 +35,9 @@ use whatsapp_rust::http::UreqHttpClient;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::passkey::{AssertionRequest, CallbackAuthenticator, PasskeyError};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::transport::{
+    BoxedStream, StreamDialer, TokioTransportError, TokioWebSocketTransportFactory,
+};
 use whatsapp_rust::types::events::{ConnectFailureReason, InboundMessage};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::{
@@ -196,6 +199,8 @@ struct State {
     lasted: Duration,
     /// How `run` paces its reconnects.
     reconnects: Reconnects,
+    /// Set while `run` waits for the internet: whether it is back.
+    internet_back: Option<Arc<AtomicBool>>,
     counts: BTreeMap<String, u64>,
     qr_n: u32,
     png: Option<PathBuf>,
@@ -224,6 +229,8 @@ struct Agent {
     status: watch::Sender<Status>,
     stopped: AtomicBool,
     disconnects: AtomicU32,
+    /// The last try to connect never left the computer: WhatsApp saw nothing of it.
+    unsent: Arc<AtomicBool>,
     passkey: AtomicBool,
 }
 
@@ -257,6 +264,7 @@ impl Agent {
             status,
             stopped: AtomicBool::new(false),
             disconnects: AtomicU32::new(0),
+            unsent: Arc::default(),
             connection: AtomicU64::new(0),
             passkey: AtomicBool::new(false),
         })
@@ -470,8 +478,30 @@ fn show_progress(status: &watch::Sender<Status>, progress: Option<u32>) {
     });
 }
 
+/// The host the library dials.
+const WHATSAPP: &str = "web.whatsapp.com";
+
 /// Paces the connections of `run`. The library asks before each try.
 struct Pace(Arc<Agent>);
+
+impl Pace {
+    const LOOK: Duration = Duration::from_secs(10);
+
+    /// Looks if the internet is back, and gives the time to wait for the answer. The
+    /// library's own waits grow with each dial that fails, up to 15 minutes, so none is
+    /// made until then.
+    fn look(back: &Arc<AtomicBool>) -> Duration {
+        let back = back.clone();
+        tokio::spawn(async move {
+            if let Ok(at) = network::lookup(WHATSAPP, 443).await
+                && !network::route(at).await.is_err_and(|e| no_route(&e))
+            {
+                back.store(true, Ordering::SeqCst);
+            }
+        });
+        Self::LOOK
+    }
+}
 
 impl whatsapp_rust::ConnectAdmission for Pace {
     fn delay(&self) -> Duration {
@@ -488,8 +518,19 @@ impl whatsapp_rust::ConnectAdmission for Pace {
         if unsaid.is_some() {
             self.0.cut_off();
         }
+        // The next try takes the place of one WhatsApp saw nothing of, and any rest
+        // came before that one.
+        if self.0.unsent.load(Ordering::SeqCst) {
+            info("no internet; waiting for it", json!({}));
+            // One of its own for each wait: a late answer to an earlier one ends nothing.
+            let back = Arc::default();
+            let wait = Self::look(&back);
+            self.0.st.lock().unwrap().internet_back = Some(back);
+            return wait;
+        }
         let rest = {
             let mut st = self.0.st.lock().unwrap();
+            st.internet_back = None;
             let said = std::mem::take(&mut st.lasted);
             let lasted = unsaid.map_or(said, |at| at.elapsed());
             st.reconnects.next(lasted)
@@ -498,6 +539,60 @@ impl whatsapp_rust::ConnectAdmission for Pace {
             warn("connections do not last", json!({"next_try_in": ms(rest)}));
         }
         rest
+    }
+
+    fn recheck(&self) -> Duration {
+        match &self.0.st.lock().unwrap().internet_back {
+            Some(back) if !back.load(Ordering::SeqCst) => Self::look(back),
+            _ => Duration::ZERO,
+        }
+    }
+}
+
+/// The computer's own network. No test uses it.
+#[cfg(not(test))]
+mod network {
+    use std::net::SocketAddr;
+    use tokio::net::{TcpStream, UdpSocket, lookup_host};
+
+    pub async fn lookup(host: &str, port: u16) -> std::io::Result<SocketAddr> {
+        let first = lookup_host((host, port)).await?.next();
+        first.ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+    /// Fails with no route to it. It sends nothing there: a UDP socket that connects
+    /// only picks its route.
+    pub async fn route(at: SocketAddr) -> std::io::Result<()> {
+        let any = if at.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        UdpSocket::bind(any).await?.connect(at).await
+    }
+    pub async fn open(at: SocketAddr) -> std::io::Result<TcpStream> {
+        TcpStream::connect(at).await
+    }
+}
+#[cfg(test)]
+use tests::network;
+
+fn no_route(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{HostUnreachable, NetworkDown, NetworkUnreachable};
+    matches!(e.kind(), HostUnreachable | NetworkDown | NetworkUnreachable)
+}
+
+/// Dials as the library's own does, and tells `Pace` of a try that never left the
+/// computer.
+struct Dialer(Arc<AtomicBool>);
+
+#[async_trait::async_trait]
+impl StreamDialer for Dialer {
+    async fn dial(&self, host: &str, port: u16) -> Result<BoxedStream, TokioTransportError> {
+        // Set first: the library drops a dial that takes 20 s, and a lookup can.
+        self.0.store(true, Ordering::SeqCst);
+        let at = network::lookup(host, port).await?;
+        self.0.store(false, Ordering::SeqCst);
+        let stream = network::open(at).await.inspect_err(|e| {
+            // Any other end, a silence too, may be WhatsApp's answer.
+            self.0.store(no_route(e), Ordering::SeqCst);
+        })?;
+        Ok(Box::new(stream))
     }
 }
 
@@ -946,7 +1041,10 @@ async fn build(
         .with_presence_policy(PresencePolicy::Manual)
         .with_http_client(http_client())
         .with_event_handler(Handler(agent.clone()))
-        .with_connect_admission(Pace(agent.clone()));
+        .with_connect_admission(Pace(agent.clone()))
+        .with_transport_factory(
+            TokioWebSocketTransportFactory::new().with_dialer(Dialer(agent.unsent.clone())),
+        );
     if let Some(journal) = receiving {
         let _ = agent.journal.set(journal.clone());
         let status = agent.status.clone();
@@ -965,9 +1063,7 @@ async fn build(
     }
     // No test reaches WhatsApp.
     #[cfg(test)]
-    let b = b
-        .with_transport_factory(tests::NoNetwork)
-        .with_version((2, 3000, 1));
+    let b = b.with_version((2, 3000, 1));
     b.build()
         .await
         .unwrap_or_else(|e| fatal("build client", json!({"err": redact(&e.to_string())})))
@@ -2115,11 +2211,61 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use whatsapp_rust::transport::{Transport, TransportError, TransportEvent, TransportFactory};
 
     /// The tests of the real client share one state directory.
     static STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// When a try reached WhatsApp.
     static DIALS: Mutex<Vec<tokio::time::Instant>> = Mutex::new(vec![]);
+    static NETWORK: Mutex<Network> = Mutex::new(Network::NoLookup);
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Network {
+        NoLookup,
+        /// Past the library's 20 s for a dial.
+        SlowNoLookup,
+        NoRoute,
+        /// WhatsApp takes the connection and ends it at once.
+        Quick,
+        /// The same, on a computer that allows no UDP.
+        NoUdp,
+        Refused,
+        Silent,
+    }
+
+    pub mod network {
+        use super::*;
+        use std::io::{Error, ErrorKind};
+
+        pub async fn lookup(_: &str, _: u16) -> std::io::Result<()> {
+            let now = *NETWORK.lock().unwrap();
+            if now == Network::SlowNoLookup {
+                tokio::time::sleep(Duration::from_secs(25)).await;
+            }
+            match now {
+                Network::NoLookup | Network::SlowNoLookup => Err(Error::other("no such host")),
+                _ => Ok(()),
+            }
+        }
+        pub async fn route(_: ()) -> std::io::Result<()> {
+            match *NETWORK.lock().unwrap() {
+                Network::NoRoute => Err(ErrorKind::NetworkUnreachable.into()),
+                Network::NoUdp => Err(ErrorKind::PermissionDenied.into()),
+                _ => Ok(()),
+            }
+        }
+        pub async fn open(_: ()) -> std::io::Result<tokio::io::DuplexStream> {
+            let now = *NETWORK.lock().unwrap();
+            if now == Network::NoRoute {
+                return Err(ErrorKind::NetworkUnreachable.into());
+            }
+            DIALS.lock().unwrap().push(tokio::time::Instant::now());
+            match now {
+                Network::Refused => Err(ErrorKind::ConnectionRefused.into()),
+                Network::Silent => std::future::pending().await,
+                _ => Ok(tokio::io::duplex(1).0),
+            }
+        }
+    }
 
     fn device() -> (Device, mpsc::UnboundedReceiver<link::Event>) {
         let dir = std::env::temp_dir().join(format!("grimstroke-device-{}", std::process::id()));
@@ -2134,19 +2280,6 @@ mod tests {
             now: Mutex::default(),
         };
         (device, told)
-    }
-
-    pub struct NoNetwork;
-
-    #[async_trait::async_trait]
-    impl TransportFactory for NoNetwork {
-        async fn create_transport(
-            &self,
-        ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), TransportError>
-        {
-            DIALS.lock().unwrap().push(tokio::time::Instant::now());
-            Err("no network".into())
-        }
     }
 
     #[test]
@@ -2222,22 +2355,66 @@ mod tests {
         assert_eq!(ends(false, false), [0; 5]);
     }
 
-    /// The real client's own loop, which finds no network.
-    #[tokio::test(start_paused = true)]
-    async fn run_goes_on_every_15_minutes_after_3_failed_tries() {
+    /// The real client's own loop, through these networks for so many minutes each.
+    /// Gives the seconds at which a try reached WhatsApp.
+    async fn run_through(networks: &[(Network, u64)]) -> Vec<u64> {
         let _one = STATE.lock().await;
         let (device, mut told) = device();
+        *NETWORK.lock().unwrap() = networks[0].0;
         let (agent, bot) = device.build(true).await;
         DIALS.lock().unwrap().clear();
+        let start = tokio::time::Instant::now();
         device.start(agent, bot);
-        tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+        for (network, minutes) in networks {
+            *NETWORK.lock().unwrap() = *network;
+            tokio::time::sleep(Duration::from_secs(60 * minutes)).await;
+        }
         let dials = DIALS.lock().unwrap().clone();
         link::Device::forget(&device).await;
-        let gaps: Vec<_> = dials.windows(2).map(|d| (d[1] - d[0]).as_secs()).collect();
-        assert!(gaps.len() >= 4, "{gaps:?}");
-        assert!(gaps[..2].iter().all(|gap| *gap < 60), "{gaps:?}");
-        assert!(gaps[2..].iter().all(|gap| *gap >= 15 * 60), "{gaps:?}");
         assert!(told.try_recv().is_err());
+        dials.iter().map(|at| (*at - start).as_secs()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_rests_at_least_15_minutes_after_3_tries_that_reached_whatsapp() {
+        for network in [Network::Quick, Network::Refused, Network::Silent] {
+            let dials = run_through(&[(network, 60)]).await;
+            let gaps: Vec<_> = dials.windows(2).map(|d| d[1] - d[0]).collect();
+            assert!(gaps.len() >= 4, "{gaps:?}");
+            assert!(gaps[..2].iter().all(|gap| *gap < 60), "{gaps:?}");
+            assert!(gaps[2..].iter().all(|gap| *gap >= 15 * 60), "{gaps:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_tries_whatsapp_within_a_minute_of_the_internet_coming_back() {
+        use Network::{NoLookup, NoRoute, NoUdp, Quick, SlowNoLookup};
+        for (cut, back) in [
+            (NoLookup, Quick),
+            (SlowNoLookup, Quick),
+            (NoRoute, Quick),
+            (NoLookup, NoUdp),
+        ] {
+            for minutes in [1, 12 * 60] {
+                let dials = run_through(&[(cut, minutes), (back, 1)]).await;
+                assert!(
+                    !dials.is_empty(),
+                    "{cut:?}, {back:?} after {minutes} minutes"
+                );
+            }
+        }
+    }
+
+    /// Else a connection that WhatsApp keeps ending would be tried on without a rest.
+    #[tokio::test(start_paused = true)]
+    async fn an_internet_cut_forgives_no_try_that_reached_whatsapp() {
+        let dials = run_through(&[
+            (Network::Quick, 10),
+            (Network::NoLookup, 30),
+            (Network::Quick, 14),
+        ])
+        .await;
+        assert_eq!(dials.len(), 4, "{dials:?}");
     }
 
     #[test]
