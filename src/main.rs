@@ -1318,7 +1318,7 @@ async fn cmd_run(args: &[String]) {
     tokio::spawn(files::run(sides, journal.clone(), status.subscribe()));
     let online = watch::Sender::new(false);
     let (states, onlines) = (status.subscribe(), online.subscribe());
-    let telling =
+    let state_keeper =
         tokio::spawn(async move { running::keep(&running_path(), states, onlines).await });
     let wire = product::Wire {
         online,
@@ -1347,8 +1347,8 @@ async fn cmd_run(args: &[String]) {
         _ = tokio::signal::ctrl_c() => info("stopping", json!({})),
     }
     // Disconnecting can take a while, and a `start` in it must not hear of a `run`.
-    telling.abort();
-    let _ = telling.await;
+    state_keeper.abort();
+    let _ = state_keeper.await;
     let _ = std::fs::remove_file(running_path());
     link::Device::disconnect(&*device).await;
 }

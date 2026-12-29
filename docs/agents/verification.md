@@ -138,8 +138,9 @@ The tests start the real binary in a directory that is paired and not linked, an
 On Windows they also set, read and delete a sign-in value of their own, and look that
 the program needs no Visual C++ runtime.
 By hand on Windows: after `autostart on`, sign out and in; Task Manager shows
-grimstroke, no window showed, even for a moment, and `status` says `"running":true`. CI can
-only show that Windows gives the program no console.
+grimstroke, no window stays open, and `status` says `"running":true`. From Windows 11 24H2
+on no window shows even for a moment: CI can only show that Windows gives the program no
+console.
 
 ### On a Windows computer
 

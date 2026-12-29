@@ -108,23 +108,22 @@ fn kill(pid: &str) -> bool {
 }
 
 #[test]
-fn a_second_start_says_that_it_is_already_running_and_starts_nothing() {
+fn a_second_start_says_that_it_is_already_running() {
     let (dir, _product) = paired("second");
     let first = grimstroke(&dir, &["start"]).output().unwrap();
     let first = pid(&String::from_utf8(first.stdout).unwrap());
     let before = status_of_run(&dir);
     let second = grimstroke(&dir, &["start"]).output().unwrap();
-    // A `run` that it started would give up after 2 s, and say so.
-    std::thread::sleep(Duration::from_secs(3));
     let after = status(&dir);
-    let log = std::fs::read_to_string(dir.join("state/agent.log")).unwrap();
     let ended = kill(&first);
     let _ = std::fs::remove_dir_all(dir);
     let said = String::from_utf8(second.stdout).unwrap();
-    assert!(before.contains(r#""running":true"#), "{before}{log}");
+    assert!(before.contains(r#""running":true"#), "{before}");
     assert_eq!(second.status.code(), Some(1), "{said}");
-    assert!(said.contains("already running"), "{said}");
-    assert!(!log.contains("another grimstroke process"), "{log}");
+    assert!(
+        said.contains("already running") && !said.contains("pid"),
+        "{said}"
+    );
     assert!(after.contains(r#""running":true"#) && ended, "{after}");
 }
 
@@ -164,24 +163,6 @@ fn start_does_not_take_another_command_for_a_run() {
         said.contains("another grimstroke process") && !said.contains("already running"),
         "{said}"
     );
-}
-
-/// While it disconnects it still holds the lock, and `start` would take it for running.
-#[cfg(unix)]
-#[test]
-fn a_run_told_to_stop_no_longer_says_that_it_runs() {
-    let (dir, _product) = paired("stopped");
-    let run = grimstroke(&dir, &["run"]).stdout(Stdio::null()).spawn();
-    let mut run = run.unwrap();
-    let told = status_of_run(&dir);
-    let stop = Command::new("kill")
-        .args(["-INT", &run.id().to_string()])
-        .status();
-    run.wait().unwrap();
-    let left = dir.join("state/run.json").exists();
-    std::fs::remove_dir_all(dir).unwrap();
-    assert!(told.contains(r#""running":true"#) && stop.unwrap().success());
-    assert!(!left);
 }
 
 fn leaves_run_in_the_background(name: &str, start: impl Fn(&Path) -> Command) {

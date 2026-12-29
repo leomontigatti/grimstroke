@@ -280,7 +280,7 @@ function Assert-OnlyOne {
     if (-not $second.WaitForExit(15000)) { $second.Kill(); throw 'the second run was not refused' }
     if ((Get-Logged 'another grimstroke process holds the session') -ne 1) { throw 'agent.log does not tell of the refused run' }
     $said = & $g --dir $d start | Select-Object -Last 1
-    if ($LASTEXITCODE -ne 1 -or $said -notlike '*already running*') { throw "the second start ended with $LASTEXITCODE`: $said" }
+    if ($LASTEXITCODE -ne 1 -or ($said | ConvertFrom-Json).msg -notlike '*already running*') { throw "the second start ended with $LASTEXITCODE`: $said" }
     if ((Get-Logged '"product connected"') -ne $connected) { throw 'one of them connected' }
     if ((Get-Run).ProcessId -ne $first) { throw 'the first one is gone' }
     Wait-Connected 5
