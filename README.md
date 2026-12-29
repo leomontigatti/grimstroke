@@ -157,6 +157,7 @@ browser control, Smart App Control.
 
 5. `& $g --dir $d autostart on` starts it at each sign-in, and `& $g --dir $d start`
    starts it now. The number is then linked from the product, by scanning its QR.
+   At sign-in nothing shows; before Windows 11 24H2 a black window shows for a moment.
 
 `& $g --dir $d status` tells how it is doing: `running`, whether the product is connected
 (`product_connected`) and WhatsApp's state (`whatsapp`). `agent.log` in the second folder
@@ -170,6 +171,8 @@ Later, set both variables of step 3 again in the new window, then:
 - **To update it**: delete the two files of the last download, or the browser saves the new
   ones under other names and step 1 checks the old. Do step 1 again, end grimstroke,
   copy the new `grimstroke.exe` over the installed one, and run `& $g --dir $d start`.
+  If that says it is already running, the old one was not ended. `autostart on` lasts
+  through an update.
 - **To remove it**: unlink the number from the product and wait until it says so, run
   `& $g --dir $d autostart off`, end it, and delete both folders. After a stop signal
   it no longer unlinks: remove the device on the phone, under Linked devices, instead.

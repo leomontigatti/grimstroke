@@ -60,6 +60,7 @@ mod windows {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::process::CommandExt as _;
     use std::ptr::null;
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
     use windows_sys::Win32::System::Threading::{
@@ -78,7 +79,8 @@ mod windows {
     pub fn start(exe: &Path, line: &OsStr) -> io::Result<u32> {
         let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
         let mut line: Vec<u16> = line.encode_wide().chain([0]).collect();
-        // It names no standard handles, so `run` gets those of its own hidden console.
+        // It names no standard handles, so `run` gets those of its own hidden console, or
+        // none where grimstroke.manifest leaves it without one.
         // Naming some takes inheritance: without it `run` would get only their numbers,
         // and write its log lines to whichever file it opens under one of them.
         let startup = STARTUPINFOW {
@@ -114,7 +116,11 @@ mod windows {
 
     /// What it printed; nothing when it failed, for whatever reason.
     fn reg(args: &[&str]) -> Result<Option<String>, String> {
-        let done = Command::new("reg").args(args).stdin(Stdio::null()).output();
+        let mut reg = Command::new("reg");
+        reg.args(args).stdin(Stdio::null());
+        // Without a console to hand on (grimstroke.manifest), it would open one of its own.
+        reg.creation_flags(CREATE_NO_WINDOW);
+        let done = reg.output();
         let done = done.map_err(|e| format!("reg: {:?}", e.kind()))?;
         let printed = String::from_utf8_lossy(&done.stdout).into_owned();
         Ok(done.status.success().then_some(printed))

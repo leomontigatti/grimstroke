@@ -230,20 +230,43 @@ function Stop-Grimstroke {
     Wait-Until 'grimstroke to end' 10 { -not (Get-Process grimstroke -ErrorAction SilentlyContinue) }
 }
 
-function Assert-NoWindow {
+# 'none' without a console, or the window of the one it has: 0 when that is hidden.
+function Get-ConsoleWindow {
     $id = (Get-Run).ProcessId
     # In another process, since a process has one console and this one keeps its own.
     $window = Start-Job -ArgumentList $id {
         param($id)
         $k = Add-Type -PassThru -Name Console -Namespace Win -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern bool FreeConsole();
-[DllImport("kernel32.dll")] public static extern bool AttachConsole(uint id);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint id);
 [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
 '@
         $null = $k::FreeConsole()
-        if (-not $k::AttachConsole($id)) { 'unknown' } else { $k::GetConsoleWindow().ToInt64() }
+        if ($k::AttachConsole($id)) { $k::GetConsoleWindow().ToInt64() }
+        else {
+            $why = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            # ERROR_INVALID_HANDLE: that process has no console.
+            if ($why -eq 6) { 'none' } else { "unknown, error $why" }
+        }
     } | Receive-Job -Wait -AutoRemoveJob
-    if ("$window" -ne '0') { throw "its console has a window ($window)" }
+    "$window"
+}
+
+function Assert-NoWindow {
+    $window = Get-ConsoleWindow
+    if ($window -notin 'none', '0') { throw "its console has a window ($window)" }
+}
+
+# `start` ends too soon to be looked at. `run` is the same program, and Windows decides on
+# a console before it reads the command.
+function Assert-NoConsoleOfItsOwn {
+    Stop-Grimstroke
+    Assert-NoNumber
+    # Without -NoNewWindow Windows gives a console program a new console, as at sign-in.
+    Start-Process $g "--dir `"$d`" run"
+    Wait-Connected
+    $window = Get-ConsoleWindow
+    if ($window -ne 'none') { throw "Windows opened a console for it ($window)" }
 }
 
 # `status` tells only of the one that holds the lock, so this reads the log.
@@ -254,12 +277,10 @@ function Assert-OnlyOne {
     Assert-NoNumber
     $second = Start-Process $g "--dir `"$d`" run" -WindowStyle Hidden -PassThru
     if (-not $second.WaitForExit(15000)) { $second.Kill(); throw 'the second run was not refused' }
-    Start-Grimstroke
-    Wait-Until 'agent.log to tell of two refused' 15 {
-        (Get-Logged 'another grimstroke process holds the session') -eq 2
-    }
+    if ((Get-Logged 'another grimstroke process holds the session') -ne 1) { throw 'agent.log does not tell of the refused run' }
+    $said = & $g --dir $d start | Select-Object -Last 1
+    if ($LASTEXITCODE -ne 1 -or $said -notlike '*already running*') { throw "the second start ended with $LASTEXITCODE`: $said" }
     if ((Get-Logged '"product connected"') -ne $connected) { throw 'one of them connected' }
-    Wait-Until 'the second start to end' 5 { @(Get-Ours).Count -eq 1 }
     if ((Get-Run).ProcessId -ne $first) { throw 'the first one is gone' }
     Wait-Connected 5
 }
@@ -308,7 +329,8 @@ function Show-Guide {
     Say '  1. With a browser, download grimstroke.exe and grimstroke.exe.sha256 into one folder.'
     Say '  2. Double-click grimstroke.exe. It is not signed, so SmartScreen may warn: look under'
     Say '     "More info", then choose "Don''t run". With Smart App Control on it may be blocked.'
-    Say '     A black window that opens and closes at once means nothing held it back.'
+    Say '     If Windows says nothing, nothing held it back. Before Windows 11 24H2 a black'
+    Say '     window then opens and closes at once.'
     Say '  3. Go on with the test, naming that folder:'
     Say "       $again -Download <folder>"
     Say '     To pair with a real product, add: -Address <its address> -Code <the code it shows>'
@@ -318,7 +340,7 @@ function Show-Rest([bool]$real) {
     Say ''
     Say 'It is still installed, for what only a person can do. In this order:'
     Say '  1. Look: no grimstroke window is open.'
-    Say '  2. Sign out and in. Did a window stay, or a prompt show? Then:'
+    Say '  2. Sign out and in. Did a window show, even for a moment, or a prompt? Then:'
     Say "       $again -AfterSignIn"
     Say '  3. Restart the computer and sign in. The same questions and the same command.'
     Say '  4. Put it to sleep for five minutes and wake it up. Then:'
@@ -390,6 +412,10 @@ function Test-Install {
             Wait-Connected
         }
     }
+    if ([Environment]::OSVersion.Version.Build -ge 26100) {
+        Step 'opened as at sign-in, Windows gives it no console' { Assert-NoConsoleOfItsOwn }
+    }
+    else { Say 'SKIP  no console at sign-in: before Windows 11 24H2 a window shows for a moment' }
     Step 'killed, the sign-in line brings it back, connected and with no window' {
         Stop-Grimstroke
         if ((Invoke-Grimstroke status).running) { throw 'status says it still runs' }
