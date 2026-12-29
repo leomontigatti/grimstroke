@@ -194,7 +194,8 @@ function Get-Ours {
 }
 
 function Get-Run {
-    $run = @(Get-Ours | Where-Object CommandLine -Match ' run$')
+    # Start-Process puts a space at the end.
+    $run = @(Get-Ours | Where-Object CommandLine -Match ' run ?$')
     if ($run.Count -ne 1) { throw "$($run.Count) grimstroke run in the background, not 1" }
     $run[0]
 }
