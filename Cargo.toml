@@ -13,7 +13,7 @@ publish = false
 # Exact pin: the API changes between minor versions (ADR-0001). Default features
 # (bundled SQLite, Tokio transport and runtime, ureq, ring) plus `passkey`. No `voip`.
 whatsapp-rust = { version = "=0.9.0", features = ["passkey"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "fs", "net"] }
 # The product connection: the crates whatsapp-rust already brings, on the same `ring`.
 tokio-websockets = { version = "0.13", features = ["client", "ring", "rand", "sha1_smol", "rustls-webpki-roots"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

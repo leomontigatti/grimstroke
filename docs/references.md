@@ -61,7 +61,14 @@ watched receipts on Linux, in December 2026. What it showed about the library:
 - **Reconnects**: the library backs off in Fibonacci steps with jitter, up to
   900 s. `run` goes on for as long as it takes, but after 3 tries in a row that
   failed, or gave a connection of less than 10 minutes, it rests 15 minutes before
-  each new one, until one does last. The one-shot commands give up after 3 disconnects. All turn auto-reconnect
+  each new one, until one does last. A try that never left the computer (no DNS
+  answer, or no route) counts for nothing: `run` then looks every 10 s for WhatsApp's
+  address and a route to it, which sends WhatsApp nothing, and tries again once it has
+  both. Any other failure counts, a refusal or a silence included, since it may be
+  WhatsApp's answer. So up to half an hour can still pass with the internet back: when
+  the computer had an address and a route all along and the tries were lost or turned
+  back further on, or when it went to sleep during such a wait.
+  The one-shot commands give up after 3 disconnects. All turn auto-reconnect
   off on logout, stream-replaced, client-outdated or a stop signal.
 - **Stop signals**: a NACK 463 or 475 on our message, `TemporaryBan`,
   `ConnectFailure` 402/403/406, an active `ReachoutTimelockUpdate`, or a
