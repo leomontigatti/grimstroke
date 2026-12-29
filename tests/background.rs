@@ -44,7 +44,34 @@ fn run_waits_for_who_holds_the_lock_for_a_moment() {
 
 #[test]
 fn start_leaves_run_in_the_background() {
-    let dir = scratch("start");
+    leaves_run_in_the_background("start", |dir| {
+        // A closing backslash, which on Windows could escape the quote after it.
+        let state = format!("state{}", std::path::MAIN_SEPARATOR);
+        let mut start = Command::new(env!("CARGO_BIN_EXE_grimstroke"));
+        start.current_dir(dir).args(["--dir", &state, "start"]);
+        start
+    });
+}
+
+/// PowerShell gives `start` a copy of its own output, beside the three standard handles.
+#[cfg(windows)]
+#[test]
+fn start_from_a_powershell_whose_output_is_read_leaves_run_in_the_background() {
+    leaves_run_in_the_background("powershell", |dir| {
+        let mut powershell = Command::new("powershell");
+        powershell.current_dir(dir);
+        powershell.env("GRIMSTROKE", env!("CARGO_BIN_EXE_grimstroke"));
+        powershell.args([
+            "-NoProfile",
+            "-Command",
+            "& $env:GRIMSTROKE --dir state start",
+        ]);
+        powershell
+    });
+}
+
+fn leaves_run_in_the_background(name: &str, start: impl Fn(&Path) -> Command) {
+    let dir = scratch(name);
     std::fs::create_dir_all(dir.join("state")).unwrap();
     // A product that never answers: `run` goes on waiting for it.
     let product = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -52,7 +79,7 @@ fn start_leaves_run_in_the_background() {
     let pairing = format!(r#"{{"url":"{url}","token":"t"}}"#);
     std::fs::write(dir.join("state/product.json"), pairing).unwrap();
 
-    let mut start = grimstroke(&dir, &["start"]);
+    let mut start = start(&dir);
     let mut start = start.stdout(Stdio::piped()).spawn().unwrap();
     let mut output = BufReader::new(start.stdout.take().unwrap());
     let mut said = String::new();
@@ -95,7 +122,7 @@ fn start_leaves_run_in_the_background() {
     }
     assert!(after.contains(r#""running":false"#), "{after}");
     assert!(ended, "{log}");
-    assert!(closed.is_ok(), "run holds the output of start");
+    assert!(matches!(closed, Ok(Ok(_))), "run holds the output of start");
 }
 
 #[test]

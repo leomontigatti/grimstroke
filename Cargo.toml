@@ -34,6 +34,10 @@ rand = "0.9"
 regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
+[target.'cfg(windows)'.dependencies]
+# To start `run` with no inherited handle. The version tokio brings.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 [dev-dependencies]
 async-channel = "2"
 flate2 = "1"
